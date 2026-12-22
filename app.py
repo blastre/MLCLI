@@ -5,7 +5,7 @@ import os
 import seaborn as sns
 import matplotlib.pyplot as plt
 
-from MLtool import MLCLIPipeline
+from MLtool import ExperimentConfig, MLCLIPipeline
 from Datatool import DataTool
 
 # ----- ML pipeline runner -----
@@ -15,26 +15,42 @@ def run_ml(df, target, api_key, temperature, test_size):
         df.to_csv(tmp.name, index=False)
         data_path = tmp.name
 
-    # run the CLI-equivalent pipeline
-    pipe = MLCLIPipeline(api_key=api_key, test_size=test_size, temperature=temperature)
-    res = pipe.run_pipeline(data_path, target, output_dir="saved_models")
+    # run the central engine through its standard config interface
+    try:
+        config = ExperimentConfig(
+            task="auto",
+            dataset=data_path,
+            target=target,
+            test_size=test_size,
+            output_dir="saved_models",
+        )
+        res = MLCLIPipeline(config).run()
+    finally:
+        os.remove(data_path)
 
-    # display results
+    # display structured results
     st.subheader("📊 Raw Data Summary")
-    st.write(f"**Shape:** {res['raw_data_info']['shape'][0]} rows, {res['raw_data_info']['shape'][1]} columns")
-    st.json(res["raw_data_info"]["missing_values"])
+    st.write(
+        f"**Shape:** {res.data_summary['n_rows_used']} rows, "
+        f"{res.data_summary['n_columns']} columns"
+    )
+    st.json(res.data_summary["missing_values"])
 
     st.subheader("🚀 Pipeline Execution Details")
-    st.write(f"**Task Type:** {res['task_type'].capitalize()}")
-    st.write(f"**Selected Model:** {res['model'].__class__.__name__}")
+    st.write(f"**Task Type:** {res.task.capitalize()}")
+    st.write(f"**Selected Model:** {res.model_name}")
+    st.write(f"**Execution Time:** {res.execution_time.total_seconds:.3f}s")
+    st.write(f"**Preprocessing:** {', '.join(res.preprocessing.steps)}")
 
     st.subheader("🏆 Performance Metrics")
-    st.json(res["metrics"])
+    st.json(res.metrics.to_dict())
 
-    st.success(f"Model saved at: `{res['model_path']}`")
+    if res.feature_importance:
+        st.subheader("🔍 Feature Importance")
+        st.json(dict(list(res.feature_importance.items())[:10]))
 
-    # clean up temp file
-    os.remove(data_path)
+    if res.artifact_path:
+        st.success(f"Model saved at: `{res.artifact_path}`")
 
 
 # ----- Data analysis runner -----

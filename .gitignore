@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+mlcli_logs/
+datatool_logs/
+saved_models/
+*.joblib

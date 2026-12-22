@@ -1,12 +1,19 @@
-dask
-groq
-joblib
+# Core ML engine
 numpy
 pandas
-pycaret
-scikit_learn
-tqdm
+scikit-learn
+joblib
+
+# Testing
+pytest
+
+# Optional CLI / data exploration components
 click
+dask
 plotext
 rich
+tqdm
+groq
 streamlit
+matplotlib
+seaborn
