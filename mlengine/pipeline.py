@@ -30,9 +30,14 @@ from .errors import (
     PredictionError,
 )
 from .evaluation import ModelEvaluator
+from .imbalance import ClassImbalanceHandler
 from .logging_utils import StageLogger
 from .prediction import Predictor, coerce_prediction_input
-from .preprocessing import DataPreprocessor, build_preprocessor_from_config
+from .preprocessing import (
+    DataPreprocessor,
+    build_preprocessor_from_config,
+    handle_duplicates,
+)
 from .result import ExecutionTimer, PipelineResult, PreprocessingResult
 from .training import ModelTrainer, extract_feature_importance
 
@@ -191,7 +196,15 @@ class MLCLIPipeline:
                 "provide more rows.",
                 stage="data_splitting",
             )
-        return X_train, X_test, y_train, y_test
+        split_info = {
+            "test_size": float(self.config.test_size),
+            "train_rows": int(len(X_train)),
+            "test_rows": int(len(X_test)),
+            "random_state": int(self.config.random_state),
+            "stratified": bool(stratify is not None),
+            "strategy": "stratified" if stratify is not None else "random",
+        }
+        return X_train, X_test, y_train, y_test, split_info
 
     # --------------------------------------------------------------------- API
     def run(self) -> PipelineResult:
@@ -218,6 +231,28 @@ class MLCLIPipeline:
                     columns=loaded.summary["n_columns"],
                 )
 
+            with self._stage(
+                "duplicate_handling",
+                timer,
+                strategy=config.duplicate_strategy,
+            ):
+                original_summary = dict(loaded.summary)
+                cleaned_frame, duplicate_info = handle_duplicates(
+                    loaded.frame, config.duplicate_strategy
+                )
+                if duplicate_info["removed"]:
+                    loaded = DataLoader(config.target).validate(cleaned_frame)
+                    loaded.summary["n_rows_raw"] = original_summary["n_rows_raw"]
+                    loaded.summary["missing_values"] = original_summary[
+                        "missing_values"
+                    ]
+                    loaded.summary["dtypes"] = original_summary["dtypes"]
+                loaded.summary["resolved_dataset_path"] = dataset_path
+                loaded.summary["duplicate_rows_detected"] = duplicate_info["detected"]
+                loaded.summary["duplicate_rows_removed"] = duplicate_info["removed"]
+                loaded.summary["duplicate_strategy"] = duplicate_info["strategy"]
+                self.logger.log("duplicate_handling_completed", **duplicate_info)
+
             with self._stage("task_detection", timer, requested_task=config.task):
                 task = self._resolve_task(
                     loaded.target_series,
@@ -240,21 +275,34 @@ class MLCLIPipeline:
             self.logger.log("task_resolved", task=task, metric=metric)
 
             with self._stage("data_splitting", timer, test_size=config.test_size):
-                X_train, X_test, y_train, y_test = self._split(
+                X_train, X_test, y_train, y_test, split_info = self._split(
                     loaded.features, loaded.target_series, task
                 )
                 self.logger.log(
                     "data_split",
                     train_rows=int(len(X_train)),
                     test_rows=int(len(X_test)),
+                    stratified=split_info["stratified"],
                 )
 
             label_encoder = None
             if task == "classification":
                 label_encoder = LabelEncoder()
-                label_encoder.fit(loaded.target_series)
+                label_encoder.fit(y_train)
                 y_train_enc = label_encoder.transform(y_train)
-                y_test_enc = label_encoder.transform(y_test)
+                try:
+                    y_test_enc = label_encoder.transform(y_test)
+                except ValueError as exc:
+                    unseen = sorted(
+                        set(y_test.astype(str)).difference(y_train.astype(str))
+                    )
+                    raise DatasetError(
+                        "Test split contains target classes not present in the "
+                        f"training split: {unseen}. Adjust test_size or provide "
+                        "more samples per class.",
+                        stage="data_splitting",
+                        cause=exc,
+                    ) from exc
             else:
                 y_train_enc = np.asarray(y_train, dtype=float)
                 y_test_enc = np.asarray(y_test, dtype=float)
@@ -265,20 +313,60 @@ class MLCLIPipeline:
                 numeric_strategy=config.numeric_strategy,
                 categorical_strategy=config.categorical_strategy,
                 scale_numeric=config.scale_numeric,
+                categorical_encoding=config.categorical_encoding,
+                numeric_scaler=config.numeric_scaler,
+                outlier_method=config.outlier_method,
+                outlier_action=config.outlier_action,
+                feature_selection=config.feature_selection,
             ):
-                preprocessor = build_preprocessor_from_config(config)
-                X_train_processed = preprocessor.fit_transform(X_train)
+                preprocessor = build_preprocessor_from_config(config, task=task)
+                X_train_processed = preprocessor.fit_transform(X_train, y_train_enc)
                 X_test_processed = preprocessor.transform(X_test)
-                preprocessing_result: PreprocessingResult = preprocessor.describe()
-                feature_names = list(preprocessing_result.feature_names)
-                self.logger.log(
-                    "preprocessing_completed",
-                    n_features_in=preprocessing_result.n_features_in,
-                    n_features_out=preprocessing_result.n_features_out,
-                    steps=preprocessing_result.steps,
-                )
+                feature_names = [
+                    str(name) for name in preprocessor.get_feature_names_out()
+                ]
                 self.preprocessor = preprocessor
                 self.feature_names = feature_names
+
+            with self._stage(
+                "imbalance_handling",
+                timer,
+                strategy=config.imbalance_strategy,
+            ):
+                imbalance_handler = ClassImbalanceHandler(
+                    strategy=config.imbalance_strategy,
+                    random_state=config.random_state,
+                )
+                X_train_fit, y_train_fit, imbalance_info = imbalance_handler.apply(
+                    X_train_processed, y_train_enc, task=task
+                )
+                self.logger.log(
+                    "imbalance_handling_completed", **imbalance_info
+                )
+
+            leakage_info = {
+                "fit_on": "training_split_only",
+                "apply_to": ["train", "test"],
+                "shared_pipeline": True,
+                "duplicates_removed_before_split": bool(
+                    duplicate_info["strategy"] == "drop"
+                ),
+                "imbalance_handling_after_split": True,
+                "model_evaluated_on_untouched_test_split": True,
+            }
+            preprocessing_result: PreprocessingResult = preprocessor.describe(
+                duplicates=duplicate_info,
+                split=split_info,
+                imbalance_handling=imbalance_info,
+                leakage_prevention=leakage_info,
+            )
+            self.logger.log(
+                "preprocessing_completed",
+                n_features_in=preprocessing_result.n_features_in,
+                n_features_out=preprocessing_result.n_features_out,
+                steps=preprocessing_result.steps,
+                checklist=preprocessing_result.checklist,
+            )
 
             with self._stage(
                 "training",
@@ -294,8 +382,13 @@ class MLCLIPipeline:
                     cv_folds=config.cv_folds,
                     random_state=config.random_state,
                     model_names=config.model_names,
+                    class_weight=(
+                        "balanced"
+                        if imbalance_info.get("use_class_weight")
+                        else None
+                    ),
                 )
-                trainer_result = trainer.train(X_train_processed, y_train_enc)
+                trainer_result = trainer.train(X_train_fit, y_train_fit)
                 self.model = trainer_result.model
                 self.model_name = trainer_result.model_name
                 self.label_encoder = label_encoder
@@ -304,6 +397,7 @@ class MLCLIPipeline:
                     model_name=trainer_result.model_name,
                     best_cv_score=trainer_result.best_cv_score,
                     candidate_scores=trainer_result.candidate_scores,
+                    training_rows=int(len(y_train_fit)),
                 )
 
             with self._stage("evaluation", timer, metric=metric):

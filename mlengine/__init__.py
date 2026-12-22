@@ -62,8 +62,17 @@ from .errors import (
     PreprocessingError,
     TrainingError,
 )
+from .imbalance import ClassImbalanceHandler
 from .logging_utils import StageLogger
 from .pipeline import MLCLIPipeline
+from .preprocessing import (
+    DataPreprocessor,
+    FeatureEngineer,
+    FeatureSelector,
+    OutlierHandler,
+    build_preprocessor_from_config,
+    handle_duplicates,
+)
 from .result import (
     ExecutionTimer,
     Metrics,
@@ -75,6 +84,13 @@ from .result import (
 __all__ = [
     "ExperimentConfig",
     "MLCLIPipeline",
+    "DataPreprocessor",
+    "FeatureEngineer",
+    "FeatureSelector",
+    "OutlierHandler",
+    "ClassImbalanceHandler",
+    "build_preprocessor_from_config",
+    "handle_duplicates",
     "DatasetStore",
     "DatasetManager",
     "DatasetVersion",

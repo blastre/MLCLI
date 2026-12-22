@@ -65,6 +65,25 @@ class ExperimentConfig:
     extract_date_features: bool = True
     text_features: bool = False
     max_text_features: int = 100
+    # Missing value / encoding / scaling
+    categorical_encoding: str = "onehot"
+    numeric_scaler: str = "standard"
+    # Duplicate handling
+    duplicate_strategy: str = "drop"
+    # Outlier detection and handling
+    outlier_method: str = "iqr"
+    outlier_action: str = "detect"
+    outlier_threshold: float | None = None
+    # Feature selection
+    feature_selection: str = "none"
+    feature_selection_k: int | None = None
+    feature_selection_threshold: float = 0.0
+    # Class imbalance handling
+    imbalance_strategy: str = "none"
+    # Additional feature engineering
+    date_cyclical_features: bool = False
+    interaction_features: bool = False
+    text_vectorizer: str = "count"
     # Model selection options
     model_names: Sequence[str] | None = None
     # Observability
@@ -113,8 +132,125 @@ class ExperimentConfig:
                     f"{CLASSIFICATION_METRICS + REGRESSION_METRICS}."
                 )
 
+        if not isinstance(self.numeric_strategy, str):
+            raise ConfigurationError("numeric_strategy must be a string.")
+        self.numeric_strategy = self.numeric_strategy.strip().lower()
+        if self.numeric_strategy not in ("mean", "median", "most_frequent", "constant"):
+            raise ConfigurationError(
+                "numeric_strategy must be one of 'mean', 'median', "
+                "'most_frequent' or 'constant'."
+            )
+        if not isinstance(self.categorical_strategy, str):
+            raise ConfigurationError("categorical_strategy must be a string.")
+        self.categorical_strategy = self.categorical_strategy.strip().lower()
+        if self.categorical_strategy not in ("most_frequent", "constant"):
+            raise ConfigurationError(
+                "categorical_strategy must be 'most_frequent' or 'constant'."
+            )
         if not isinstance(self.scale_numeric, bool):
             raise ConfigurationError("scale_numeric must be a boolean.")
+        if not isinstance(self.categorical_encoding, str):
+            raise ConfigurationError("categorical_encoding must be a string.")
+        self.categorical_encoding = self.categorical_encoding.strip().lower()
+        if self.categorical_encoding not in ("onehot", "ordinal"):
+            raise ConfigurationError(
+                "categorical_encoding must be 'onehot' or 'ordinal'."
+            )
+        if not isinstance(self.numeric_scaler, str):
+            raise ConfigurationError("numeric_scaler must be a string.")
+        self.numeric_scaler = self.numeric_scaler.strip().lower()
+        if self.numeric_scaler not in ("standard", "minmax", "robust", "none"):
+            raise ConfigurationError(
+                "numeric_scaler must be one of 'standard', 'minmax', 'robust' or 'none'."
+            )
+        if not isinstance(self.duplicate_strategy, str):
+            raise ConfigurationError("duplicate_strategy must be a string.")
+        self.duplicate_strategy = self.duplicate_strategy.strip().lower()
+        if self.duplicate_strategy not in ("drop", "keep"):
+            raise ConfigurationError(
+                "duplicate_strategy must be 'drop' or 'keep'."
+            )
+        if not isinstance(self.outlier_method, str):
+            raise ConfigurationError("outlier_method must be a string.")
+        self.outlier_method = self.outlier_method.strip().lower()
+        if self.outlier_method not in ("none", "iqr", "zscore"):
+            raise ConfigurationError(
+                "outlier_method must be one of 'none', 'iqr' or 'zscore'."
+            )
+        if not isinstance(self.outlier_action, str):
+            raise ConfigurationError("outlier_action must be a string.")
+        self.outlier_action = self.outlier_action.strip().lower()
+        if self.outlier_action == "cap":
+            self.outlier_action = "clip"
+        if self.outlier_action not in ("detect", "clip", "none"):
+            raise ConfigurationError(
+                "outlier_action must be one of 'detect', 'clip' or 'none'."
+            )
+        if self.outlier_threshold is not None:
+            if isinstance(self.outlier_threshold, bool) or not isinstance(
+                self.outlier_threshold, (int, float)
+            ):
+                raise ConfigurationError("outlier_threshold must be a positive number or None.")
+            if float(self.outlier_threshold) <= 0:
+                raise ConfigurationError("outlier_threshold must be greater than 0.")
+            self.outlier_threshold = float(self.outlier_threshold)
+        if not isinstance(self.feature_selection, str):
+            raise ConfigurationError("feature_selection must be a string.")
+        self.feature_selection = self.feature_selection.strip().lower()
+        if self.feature_selection not in (
+            "none",
+            "variance",
+            "univariate",
+            "mutual_info",
+        ):
+            raise ConfigurationError(
+                "feature_selection must be one of 'none', 'variance', "
+                "'univariate' or 'mutual_info'."
+            )
+        if self.feature_selection_k is not None:
+            if isinstance(self.feature_selection_k, str) and self.feature_selection_k.strip().lower() == "all":
+                self.feature_selection_k = None
+            elif (
+                isinstance(self.feature_selection_k, bool)
+                or not isinstance(self.feature_selection_k, int)
+                or self.feature_selection_k < 1
+            ):
+                raise ConfigurationError(
+                    "feature_selection_k must be a positive integer or None."
+                )
+        if isinstance(self.feature_selection_threshold, bool) or not isinstance(
+            self.feature_selection_threshold, (int, float)
+        ):
+            raise ConfigurationError("feature_selection_threshold must be a number.")
+        if float(self.feature_selection_threshold) < 0:
+            raise ConfigurationError("feature_selection_threshold cannot be negative.")
+        self.feature_selection_threshold = float(self.feature_selection_threshold)
+        if not isinstance(self.imbalance_strategy, str):
+            raise ConfigurationError("imbalance_strategy must be a string.")
+        strategy = self.imbalance_strategy.strip().lower()
+        aliases = {
+            "random_oversample": "oversample",
+            "oversampling": "oversample",
+            "random_undersample": "undersample",
+            "undersampling": "undersample",
+            "balanced": "class_weight",
+        }
+        strategy = aliases.get(strategy, strategy)
+        if strategy not in ("none", "class_weight", "oversample", "undersample", "smote"):
+            raise ConfigurationError(
+                "imbalance_strategy must be one of 'none', 'class_weight', "
+                "'oversample', 'undersample' or 'smote'."
+            )
+        self.imbalance_strategy = strategy
+        if not isinstance(self.date_cyclical_features, bool):
+            raise ConfigurationError("date_cyclical_features must be a boolean.")
+        if not isinstance(self.interaction_features, bool):
+            raise ConfigurationError("interaction_features must be a boolean.")
+        if not isinstance(self.text_vectorizer, str):
+            raise ConfigurationError("text_vectorizer must be a string.")
+        self.text_vectorizer = self.text_vectorizer.strip().lower()
+        if self.text_vectorizer not in ("count", "tfidf"):
+            raise ConfigurationError("text_vectorizer must be 'count' or 'tfidf'.")
         if not isinstance(self.extract_date_features, bool):
             raise ConfigurationError("extract_date_features must be a boolean.")
         if not isinstance(self.text_features, bool):

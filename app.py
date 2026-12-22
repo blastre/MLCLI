@@ -48,6 +48,7 @@ def run_ml(df, target, api_key, temperature, test_size):
     st.write(f"**Selected Model:** {res.model_name}")
     st.write(f"**Execution Time:** {res.execution_time.total_seconds:.3f}s")
     st.write(f"**Preprocessing:** {', '.join(res.preprocessing.steps)}")
+    st.code(res.preprocessing.format_report())
 
     st.subheader("🏆 Performance Metrics")
     st.json(res.metrics.to_dict())

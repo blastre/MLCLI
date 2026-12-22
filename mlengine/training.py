@@ -74,18 +74,28 @@ def resolve_candidate_models(
     task: str,
     random_state: int = 42,
     model_names: list[str] | None = None,
+    class_weight: str | dict[str, float] | None = None,
 ) -> dict[str, Any]:
     defaults = build_candidate_models(task, random_state)
     if not model_names:
-        return defaults
-    selected: dict[str, Any] = {}
-    for name in model_names:
-        if name not in defaults:
-            raise TrainingError(
-                f"Unknown model {name!r} for task {task!r}. "
-                f"Available models: {list(defaults)}."
-            )
-        selected[name] = defaults[name]
+        selected = defaults
+    else:
+        selected = {}
+        for name in model_names:
+            if name not in defaults:
+                raise TrainingError(
+                    f"Unknown model {name!r} for task {task!r}. "
+                    f"Available models: {list(defaults)}."
+                )
+            selected[name] = defaults[name]
+    if class_weight is not None and task == "classification":
+        for estimator in selected.values():
+            try:
+                params = estimator.get_params(deep=False)
+            except Exception:
+                params = {}
+            if "class_weight" in params:
+                estimator.set_params(class_weight=class_weight)
     return selected
 
 
@@ -99,12 +109,14 @@ class ModelTrainer:
         cv_folds: int = 5,
         random_state: int = 42,
         model_names: list[str] | None = None,
+        class_weight: str | dict[str, float] | None = None,
     ):
         self.task = task
         self.metric = metric
         self.cv_folds = cv_folds
         self.random_state = random_state
         self.model_names = model_names
+        self.class_weight = class_weight
 
     def _cv_splitter(self, y: np.ndarray):
         n_splits = min(self.cv_folds, len(y))
@@ -126,7 +138,10 @@ class ModelTrainer:
             raise TrainingError("X_train and y_train have mismatched row counts.")
 
         candidates = resolve_candidate_models(
-            self.task, self.random_state, self.model_names
+            self.task,
+            self.random_state,
+            self.model_names,
+            class_weight=self.class_weight,
         )
         scoring = CV_SCORING[self.task].get(self.metric)
         if scoring is None:

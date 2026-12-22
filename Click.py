@@ -87,7 +87,117 @@ def start():
 @click.option("-o", "--output-dir", default="saved_models", help="Where to save models")
 @click.option("-T", "--temperature", type=float, default=None, help="Kept for backwards compatibility")
 @click.option("-V", "--dataset-version", type=int, default=None, help="Version of a managed dataset")
-def ml_run(data, target, api_key, test_size, metric, batch_size, temperature, output_dir, dataset_version):
+@click.option(
+    "--numeric-strategy",
+    type=click.Choice(["mean", "median", "most_frequent", "constant"]),
+    default="mean",
+    show_default=True,
+    help="Numerical missing-value imputation strategy",
+)
+@click.option(
+    "--categorical-strategy",
+    type=click.Choice(["most_frequent", "constant"]),
+    default="most_frequent",
+    show_default=True,
+    help="Categorical missing-value imputation strategy",
+)
+@click.option(
+    "--categorical-encoding",
+    type=click.Choice(["onehot", "ordinal"]),
+    default="onehot",
+    show_default=True,
+    help="Categorical feature encoding",
+)
+@click.option(
+    "--numeric-scaler",
+    "--scaler",
+    "numeric_scaler",
+    type=click.Choice(["standard", "minmax", "robust", "none"]),
+    default="standard",
+    show_default=True,
+    help="Numerical feature scaling",
+)
+@click.option("--scale-numeric/--no-scale-numeric", default=True, show_default=True)
+@click.option(
+    "--duplicate-strategy",
+    type=click.Choice(["drop", "keep"]),
+    default="drop",
+    show_default=True,
+    help="How duplicate rows are handled before splitting",
+)
+@click.option(
+    "--outlier-method",
+    type=click.Choice(["none", "iqr", "zscore"]),
+    default="iqr",
+    show_default=True,
+    help="Outlier detection method",
+)
+@click.option(
+    "--outlier-action",
+    type=click.Choice(["detect", "clip", "none"]),
+    default="detect",
+    show_default=True,
+    help="What to do with detected outliers",
+)
+@click.option("--outlier-threshold", type=float, default=None, help="IQR multiplier or Z-Score threshold")
+@click.option(
+    "--feature-selection",
+    type=click.Choice(["none", "variance", "univariate", "mutual_info"]),
+    default="none",
+    show_default=True,
+    help="Feature selection method",
+)
+@click.option("--feature-selection-k", type=int, default=None, help="Number of features to keep")
+@click.option("--feature-selection-threshold", type=float, default=0.0, show_default=True)
+@click.option(
+    "--imbalance-strategy",
+    type=click.Choice(["none", "class_weight", "oversample", "undersample", "smote"]),
+    default="none",
+    show_default=True,
+    help="Class imbalance handling (training data only)",
+)
+@click.option("--date-features/--no-date-features", "extract_date_features", default=True, show_default=True)
+@click.option("--date-cyclical-features", is_flag=True, default=False, help="Add cyclical month/day date features")
+@click.option("--text-features", is_flag=True, default=False, help="Enable text vectorization features")
+@click.option(
+    "--text-vectorizer",
+    type=click.Choice(["count", "tfidf"]),
+    default="count",
+    show_default=True,
+    help="Text vectorizer",
+)
+@click.option("--max-text-features", type=int, default=100, show_default=True)
+@click.option("--interaction-features", is_flag=True, default=False, help="Add pairwise numeric interactions")
+def ml_run(
+    data,
+    target,
+    api_key,
+    test_size,
+    metric,
+    batch_size,
+    temperature,
+    output_dir,
+    dataset_version,
+    numeric_strategy,
+    categorical_strategy,
+    categorical_encoding,
+    numeric_scaler,
+    scale_numeric,
+    duplicate_strategy,
+    outlier_method,
+    outlier_action,
+    outlier_threshold,
+    feature_selection,
+    feature_selection_k,
+    feature_selection_threshold,
+    imbalance_strategy,
+    extract_date_features,
+    date_cyclical_features,
+    text_features,
+    text_vectorizer,
+    max_text_features,
+    interaction_features,
+):
     os.makedirs(output_dir, exist_ok=True)
     click.secho(
         f"[ML engine] test_size={test_size}, metric={metric or 'auto'}",
@@ -103,6 +213,25 @@ def ml_run(data, target, api_key, test_size, metric, batch_size, temperature, ou
         metric=metric,
         output_dir=output_dir,
         save_model=True,
+        numeric_strategy=numeric_strategy,
+        categorical_strategy=categorical_strategy,
+        categorical_encoding=categorical_encoding,
+        numeric_scaler=numeric_scaler,
+        scale_numeric=scale_numeric,
+        duplicate_strategy=duplicate_strategy,
+        outlier_method=outlier_method,
+        outlier_action=outlier_action,
+        outlier_threshold=outlier_threshold,
+        feature_selection=feature_selection,
+        feature_selection_k=feature_selection_k,
+        feature_selection_threshold=feature_selection_threshold,
+        imbalance_strategy=imbalance_strategy,
+        extract_date_features=extract_date_features,
+        date_cyclical_features=date_cyclical_features,
+        text_features=text_features,
+        text_vectorizer=text_vectorizer,
+        max_text_features=max_text_features,
+        interaction_features=interaction_features,
     )
     pipe = MLCLIPipeline(config)
     with click.progressbar(
@@ -145,11 +274,14 @@ def ml_run(data, target, api_key, test_size, metric, batch_size, temperature, ou
     click.echo(f"- Train/Test Split: {100 * (1 - config.test_size):.0f}%/{100 * config.test_size:.0f}%")
     click.echo(f"- Execution Time: {res.execution_time.total_seconds:.3f}s")
 
-    click.secho("\nPreprocessing Steps:", fg="green", bold=True)
-    for step in res.preprocessing.steps:
-        click.echo(f"  - {step}")
+    click.secho("\nPreprocessing Pipeline", fg="green", bold=True)
+    click.echo()
+    for line in (res.preprocessing.checklist or res.preprocessing.build_checklist()):
+        click.echo(line)
+    click.echo()
     click.echo(f"  - Numeric Features: {res.preprocessing.numeric_columns}")
     click.echo(f"  - Categorical Features: {res.preprocessing.categorical_columns}")
+    click.echo(f"  - Output Features: {res.preprocessing.n_features_out}")
 
     click.secho("\nModel Selection:", fg="bright_cyan", bold=True)
     click.echo(f"- Selected Model: {res.model_name}")
