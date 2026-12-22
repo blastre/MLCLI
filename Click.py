@@ -1,13 +1,22 @@
 import os
 os.environ["LIGHTGBM_VERBOSITY"] = "0"
 
+import json
 import warnings
 import logging
-from typing import List, Tuple
+from typing import Any, List, Tuple
 
 import click
 
-from MLtool import ExperimentConfig, MLCLIError, MLCLIPipeline
+from MLtool import (
+    DatasetStore,
+    ExperimentConfig,
+    MLCLIError,
+    MLCLIPipeline,
+    detect_targets,
+    profile_dataframe,
+    validate_csv,
+)
 from Datatool import DataTool
 import pandas as pd
 
@@ -31,11 +40,12 @@ def start():
 
     click.secho("ml-run", fg="green", bold=True)
     click.echo("  Run the ML pipeline with detailed output.")
-    click.echo("  Usage: python Click.py ml-run <data_path> <target_column> [OPTIONS]")
+    click.echo("  Usage: python Click.py ml-run <data_path|dataset[@version]> <target_column> [OPTIONS]")
     click.echo("  Options:")
     click.echo("    -t, --test-size FLOAT   Test split fraction (default: 0.2)")
     click.echo("    -m, --metric TEXT       Optimization metric (optional)")
-    click.echo("    -o, --output-dir TEXT   Directory to save models (default: saved_models)\n")
+    click.echo("    -o, --output-dir TEXT   Directory to save models (default: saved_models)")
+    click.echo("    -V, --dataset-version   Version of a managed dataset (optional)\n")
 
     click.secho("data-run", fg="green", bold=True)
     click.echo("  Analyze & visualize your dataset with LLM support.")
@@ -49,10 +59,26 @@ def start():
     click.echo("    --no-llm                Skip LLM summary and query")
     click.echo("\n--------------------------------------------------\n")
 
+    click.secho("dataset", fg="green", bold=True)
+    click.echo("  Manage versioned dataset resources (CSV).")
+    click.echo("  Usage: python Click.py dataset <COMMAND> [ARGS] [OPTIONS]")
+    click.echo("  Commands:")
+    click.echo("    upload          Validate and upload a CSV dataset")
+    click.echo("    validate        Check format, columns and data types")
+    click.echo("    profile         Missing values, distributions, duplicates, targets")
+    click.echo("    targets         Detect possible target columns")
+    click.echo("    preview         Display rows and column information")
+    click.echo("    list            List managed datasets")
+    click.echo("    info            Show metadata for a dataset version")
+    click.echo("    versions        List stored versions of a dataset")
+    click.echo("  Options for commands: -r/--root, --version, --json")
+    click.echo("  Dataset store: MLCLI_DATASET_DIR (default: .mlcli/datasets)")
+    click.echo("\n--------------------------------------------------\n")
+
 
 # ----- ML engine runner -----
 @cli.command("ml-run")
-@click.argument("data", type=click.Path(exists=True))
+@click.argument("data", type=str)
 @click.argument("target", type=str)
 @click.option("-k", "--api-key", envvar=["GROQ_API", "GROQ_API_KEY"], help="Unused; kept for backwards compatibility")
 @click.option("-t", "--test-size", default=0.2, help="Test split fraction")
@@ -60,7 +86,8 @@ def start():
 @click.option("-b", "--batch-size", default=10000, help="Kept for backwards compatibility")
 @click.option("-o", "--output-dir", default="saved_models", help="Where to save models")
 @click.option("-T", "--temperature", type=float, default=None, help="Kept for backwards compatibility")
-def ml_run(data, target, api_key, test_size, metric, batch_size, temperature, output_dir):
+@click.option("-V", "--dataset-version", type=int, default=None, help="Version of a managed dataset")
+def ml_run(data, target, api_key, test_size, metric, batch_size, temperature, output_dir, dataset_version):
     os.makedirs(output_dir, exist_ok=True)
     click.secho(
         f"[ML engine] test_size={test_size}, metric={metric or 'auto'}",
@@ -70,6 +97,7 @@ def ml_run(data, target, api_key, test_size, metric, batch_size, temperature, ou
     config = ExperimentConfig(
         task="auto",
         dataset=data,
+        dataset_version=dataset_version,
         target=target,
         test_size=test_size,
         metric=metric,
@@ -143,7 +171,7 @@ def ml_run(data, target, api_key, test_size, metric, batch_size, temperature, ou
 
 # ----- Datatool runner -----
 @cli.command("data-run")
-@click.argument("data", type=click.Path(exists=True))
+@click.argument("data", type=str)
 @click.argument("target", type=str)
 @click.option("-k", "--api-key", envvar=["GROQ_API", "GROQ_API_KEY"], help="GROQ API key")
 @click.option("-n", "--top-n", default=5, help="How many top features to show")
@@ -158,8 +186,13 @@ def data_run(data, target, api_key, top_n, query, interactive, no_plots, no_llm)
 
     dt = DataTool(api_key if not no_llm else None)
 
+    try:
+        data_path = DatasetStore().resolve(data, strict=False)
+    except MLCLIError:
+        data_path = data
+
     with click.progressbar(length=1, label="Loading data", fill_char=click.style('#', fg='green')) as bar:
-        df = dt.load_data(data)
+        df = dt.load_data(data_path)
         bar.update(1)
 
     with click.progressbar(length=1, label="Analyzing dataset", fill_char=click.style('#', fg='green')) as bar:
@@ -236,6 +269,450 @@ def run_query_loop(dt: DataTool, info: dict, corr: pd.DataFrame, target: str):
     except KeyboardInterrupt:
         click.secho("\nExiting query mode.", fg="yellow")
     click.echo("Thank you for using DataTool!")
+
+
+# ----- Dataset resources -----
+def _format_bytes(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size} B"
+
+
+def _format_pct(value: float) -> str:
+    rounded = round(value)
+    if abs(value - rounded) < 0.05:
+        return f"{rounded:.0f}%"
+    return f"{value:.1f}%"
+
+
+def _truncate(value: Any, width: int = 36) -> str:
+    text = "null" if value is None else str(value).replace("\n", " ")
+    if len(text) > width:
+        return text[: width - 1] + "…"
+    return text
+
+
+def _print_table(headers: List[str], rows: List[List[Any]], max_width: int = 36) -> None:
+    rendered = [[_truncate(cell, max_width) for cell in row] for row in rows]
+    widths = [len(header) for header in headers]
+    for row in rendered:
+        for index, cell in enumerate(row):
+            if index < len(widths):
+                widths[index] = max(widths[index], len(cell))
+    click.secho("  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)).rstrip(), bold=True)
+    click.echo("  ".join("-" * width for width in widths))
+    for row in rendered:
+        click.echo("  ".join(row[i].ljust(widths[i]) for i in range(len(headers))).rstrip())
+
+
+def _display_validation(result, source_label: str | None = None) -> None:
+    if source_label:
+        click.secho(source_label, fg="bright_cyan", bold=True)
+    if result.valid:
+        click.secho("Validated", fg="green", bold=True)
+    else:
+        click.secho("Invalid", fg="red", bold=True)
+    if result.checks:
+        click.echo(
+            "Checks: "
+            + ", ".join(f"{name}={'ok' if ok else 'failed'}" for name, ok in result.checks.items())
+        )
+    if result.errors:
+        click.echo()
+        click.secho("Errors:", fg="red", bold=True)
+        for message in result.errors:
+            click.echo(f"  - {message}")
+    if result.warnings:
+        click.echo()
+        click.secho("Warnings:", fg="yellow", bold=True)
+        for message in result.warnings:
+            click.echo(f"  - {message}")
+
+
+def _display_metadata(metadata, store_root: str | None = None) -> None:
+    click.secho(f"{metadata.name} ({metadata.version_label})", fg="bright_cyan", bold=True)
+    click.echo(f"Source file: {metadata.source_filename}")
+    click.echo(f"Format: {metadata.format}")
+    click.echo(f"Rows: {metadata.row_count:,}  |  Columns: {metadata.column_count}")
+    click.echo(f"Size: {_format_bytes(metadata.size_bytes)} ({metadata.size_bytes:,} bytes)")
+    click.echo(f"SHA-256: {metadata.sha256}")
+    click.echo(f"Uploaded: {metadata.uploaded_at}")
+    click.echo(f"Validated: {'yes' if metadata.validation.valid else 'no'}")
+    click.echo(f"Path: {metadata.path}")
+    if store_root:
+        click.echo(f"Store: {store_root}")
+    if metadata.description:
+        click.echo(f"Description: {metadata.description}")
+    if metadata.targets:
+        top = metadata.targets[0]
+        click.echo(f"Suggested target: {top.column} ({top.task}, confidence {top.confidence:.2f})")
+    click.echo()
+    click.secho("Schema", bold=True)
+    _print_table(
+        ["Column", "Type", "Dtype", "Nullable"],
+        [
+            [
+                col.get("name"),
+                col.get("type"),
+                col.get("dtype"),
+                "yes" if col.get("nullable") else "no",
+            ]
+            for col in metadata.schema
+        ],
+    )
+
+
+def _display_profile(
+    profile: dict,
+    *,
+    title: str,
+    validated: bool,
+    candidates: list | None = None,
+) -> None:
+    summary = profile.get("summary", {})
+    rows = int(summary.get("rows", profile.get("rows", 0)))
+    cols = int(summary.get("columns", profile.get("columns", 0)))
+    click.secho(title, fg="bright_cyan", bold=True)
+    click.echo(f"{rows:,} rows · {cols} columns")
+    if validated:
+        click.secho("Validated", fg="green", bold=True)
+    else:
+        click.secho("Not validated", fg="yellow", bold=True)
+    click.echo()
+
+    target_classes = summary.get("target_classes")
+    click.echo(f"  Features:          {summary.get('features', cols)}")
+    click.echo(f"  Missing values:    {_format_pct(float(summary.get('missing_pct', 0.0)))}")
+    click.echo(f"  Duplicate rows:    {int(summary.get('duplicate_rows', 0)):,}")
+    click.echo(f"  Target classes:    {target_classes if target_classes is not None else '—'}")
+
+    click.echo()
+    click.secho("Detected columns", bold=True)
+    column_map = profile.get("columns", {})
+    _print_table(
+        ["Column", "Type", "Missing", "Unique"],
+        [
+            [
+                name,
+                info.get("type"),
+                _format_pct(float(info.get("missing_pct", 0.0))),
+                info.get("unique_count", 0),
+            ]
+            for name, info in column_map.items()
+        ],
+    )
+
+    if candidates:
+        click.echo()
+        click.secho("Possible targets", bold=True)
+        for candidate in candidates:
+            reasons = "; ".join(candidate.reasons) if getattr(candidate, "reasons", None) else ""
+            suffix = f": {reasons}" if reasons else ""
+            click.echo(
+                f"  - {candidate.column} ({candidate.task}, "
+                f"confidence {candidate.confidence:.2f}){suffix}"
+            )
+
+
+@cli.group("dataset")
+def dataset_group():
+    """Manage versioned dataset resources."""
+    pass
+
+
+def _root_option(func):
+    return click.option(
+        "-r",
+        "--root",
+        envvar="MLCLI_DATASET_DIR",
+        default=None,
+        help="Dataset store directory (default: .mlcli/datasets)",
+    )(func)
+
+
+@dataset_group.command("upload")
+@click.argument("file", type=click.Path(exists=True, dir_okay=False))
+@click.option("-n", "--name", default=None, help="Dataset name (default: file stem)")
+@click.option("-d", "--description", default=None, help="Optional description")
+@_root_option
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output")
+def dataset_upload(file, name, description, root, as_json):
+    """Validate a CSV file and store it as a new dataset version."""
+    store = DatasetStore(root)
+    try:
+        metadata = store.upload(file, name=name, description=description)
+    except MLCLIError as exc:
+        if not as_json:
+            raise click.ClickException(str(exc)) from exc
+        click.echo(json.dumps({"error": str(exc)}, indent=2))
+        raise click.exceptions.Exit(1)
+
+    if as_json:
+        click.echo(json.dumps(metadata.to_dict(), indent=2, default=str))
+        return
+    click.secho(
+        f"Uploaded {metadata.name} {metadata.version_label} "
+        f"from {metadata.source_filename}",
+        fg="green",
+        bold=True,
+    )
+    _display_metadata(metadata, store.root)
+    if metadata.validation.warnings:
+        click.echo()
+        click.secho("Validation warnings:", fg="yellow", bold=True)
+        for warning in metadata.validation.warnings:
+            click.echo(f"  - {warning}")
+
+
+@dataset_group.command("validate")
+@click.argument("source")
+@click.option("-v", "--version", default=None, help="Dataset version (e.g. v1 or latest)")
+@_root_option
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output")
+def dataset_validate(source, version, root, as_json):
+    """Validate a CSV file or a managed dataset version."""
+    store = DatasetStore(root)
+    try:
+        result = store.validate(source, version=version)
+    except MLCLIError as exc:
+        if not as_json:
+            raise click.ClickException(str(exc)) from exc
+        click.echo(json.dumps({"error": str(exc)}, indent=2))
+        raise click.exceptions.Exit(1)
+
+    if as_json:
+        click.echo(json.dumps(result.to_dict(), indent=2, default=str))
+    else:
+        _display_validation(result, source)
+    if not result.valid:
+        raise click.exceptions.Exit(1)
+
+
+@dataset_group.command("profile")
+@click.argument("source")
+@click.option("-v", "--version", default=None, help="Dataset version (e.g. v1 or latest)")
+@_root_option
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output")
+def dataset_profile(source, version, root, as_json):
+    """Profile a CSV file or a managed dataset version."""
+    store = DatasetStore(root)
+    try:
+        if os.path.exists(source):
+            validation = validate_csv(source)
+            if not validation.valid:
+                raise click.ClickException(
+                    "Cannot profile invalid dataset: " + "; ".join(validation.errors)
+                )
+            frame = pd.read_csv(source)
+            candidates = detect_targets(frame)
+            profile = profile_dataframe(frame, targets=candidates)
+            title = os.path.basename(source)
+            validated = validation.valid
+            dataset_name = os.path.basename(source)
+            dataset_version = None
+        else:
+            record = store.get(source, version)
+            profile = record.profile
+            candidates = record.targets
+            title = f"{record.source_filename or record.name} ({record.version_label})"
+            validated = record.validation.valid
+            dataset_name = record.name
+            dataset_version = record.version
+    except MLCLIError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except Exception as exc:
+        raise click.ClickException(f"Failed to profile dataset {source!r}: {exc}") from exc
+
+    if as_json:
+        payload = {
+            "name": dataset_name,
+            "version": dataset_version,
+            "profile": profile,
+            "targets": [candidate.to_dict() for candidate in (candidates or [])],
+        }
+        click.echo(json.dumps(payload, indent=2, default=str))
+        return
+    _display_profile(profile, title=title, validated=validated, candidates=candidates)
+
+
+@dataset_group.command("targets")
+@click.argument("name")
+@click.option("-v", "--version", default=None, help="Dataset version (e.g. v1 or latest)")
+@click.option("--max", "max_candidates", type=int, default=5, help="Maximum candidates")
+@_root_option
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output")
+def dataset_targets(name, version, max_candidates, root, as_json):
+    """Detect possible target columns for a managed dataset."""
+    store = DatasetStore(root)
+    try:
+        record = store.get(name, version)
+        candidates = store.detect_targets(
+            record.name, record.version, max_candidates=max_candidates
+        )
+    except MLCLIError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps([candidate.to_dict() for candidate in candidates], indent=2))
+        return
+    click.secho(
+        f"Target candidates for {record.name} ({record.version_label})",
+        fg="bright_cyan",
+        bold=True,
+    )
+    if not candidates:
+        click.echo("No obvious target column detected.")
+        return
+    _print_table(
+        ["Column", "Task", "Confidence", "Type", "Unique", "Reasons"],
+        [
+            [
+                candidate.column,
+                candidate.task,
+                f"{candidate.confidence:.2f}",
+                candidate.logical_type,
+                candidate.unique_count,
+                "; ".join(candidate.reasons),
+            ]
+            for candidate in candidates
+        ],
+    )
+
+
+dataset_group.add_command(dataset_targets, "detect-target")
+
+
+@dataset_group.command("preview")
+@click.argument("name")
+@click.option("-v", "--version", default=None, help="Dataset version (e.g. v1 or latest)")
+@click.option("-n", "--rows", type=int, default=5, show_default=True, help="Rows to display")
+@click.option("--offset", type=int, default=0, show_default=True, help="Rows to skip")
+@_root_option
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output")
+def dataset_preview(name, version, rows, offset, root, as_json):
+    """Display rows and column information for a managed dataset."""
+    store = DatasetStore(root)
+    try:
+        preview = store.preview(name, version=version, rows=rows, offset=offset)
+    except MLCLIError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(preview.to_dict(), indent=2, default=str))
+        return
+
+    click.secho(f"{preview.name} (v{preview.version})", fg="bright_cyan", bold=True)
+    if preview.rows:
+        click.echo(
+            f"Showing rows {preview.offset + 1}–{preview.offset + len(preview.rows)} "
+            f"of {preview.total_rows:,} rows · {preview.total_columns} columns"
+        )
+    else:
+        click.echo(
+            f"Showing 0 of {preview.total_rows:,} rows · {preview.total_columns} columns"
+        )
+    click.echo(
+        "Columns: "
+        + ", ".join(
+            f"{col.get('name')} ({col.get('type')}"
+            + (f", {col.get('missing_pct', 0):.1f}% missing" if col.get("missing_pct") else "")
+            + ")"
+            for col in preview.columns
+        )
+    )
+    if not preview.rows:
+        click.echo("(no rows)")
+        return
+    headers = [str(col.get("name")) for col in preview.columns]
+    table_rows = [[row.get(header) for header in headers] for row in preview.rows]
+    click.echo()
+    _print_table(headers, table_rows, max_width=28)
+
+
+@dataset_group.command("list")
+@_root_option
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output")
+def dataset_list(root, as_json):
+    """List managed datasets."""
+    store = DatasetStore(root)
+    datasets = store.list_datasets()
+    if as_json:
+        click.echo(json.dumps([item.to_dict() for item in datasets], indent=2, default=str))
+        return
+    if not datasets:
+        click.echo(f"No datasets found in {store.root}. Upload one with `dataset upload`.")
+        return
+    _print_table(
+        ["Name", "Latest", "Versions", "Rows", "Columns", "Size", "Updated At"],
+        [
+            [
+                item.name,
+                f"v{item.latest_version}",
+                len(item.versions),
+                f"{item.row_count:,}",
+                item.column_count,
+                _format_bytes(item.size_bytes),
+                item.updated_at,
+            ]
+            for item in datasets
+        ],
+    )
+
+
+@dataset_group.command("info")
+@click.argument("name")
+@click.option("-v", "--version", default=None, help="Dataset version (e.g. v1 or latest)")
+@_root_option
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output")
+def dataset_info(name, version, root, as_json):
+    """Show stored metadata for a dataset version."""
+    store = DatasetStore(root)
+    try:
+        metadata = store.get(name, version)
+    except MLCLIError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        click.echo(json.dumps(metadata.to_dict(), indent=2, default=str))
+        return
+    _display_metadata(metadata, store.root)
+
+
+dataset_group.add_command(dataset_info, "metadata")
+
+
+@dataset_group.command("versions")
+@click.argument("name")
+@_root_option
+@click.option("--json", "as_json", is_flag=True, help="Print JSON output")
+def dataset_versions(name, root, as_json):
+    """List every stored version of a dataset."""
+    store = DatasetStore(root)
+    try:
+        versions = store.list_versions(name)
+    except MLCLIError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        click.echo(json.dumps([item.to_dict() for item in versions], indent=2, default=str))
+        return
+    click.secho(f"Versions of {name}", fg="bright_cyan", bold=True)
+    _print_table(
+        ["Version", "Source file", "Rows", "Columns", "Size", "SHA-256", "Uploaded"],
+        [
+            [
+                item.version_label,
+                item.source_filename,
+                f"{item.row_count:,}",
+                item.column_count,
+                _format_bytes(item.size_bytes),
+                item.sha256[:12] + "…" if item.sha256 else "",
+                item.uploaded_at,
+            ]
+            for item in versions
+        ],
+    )
 
 
 if __name__ == "__main__":

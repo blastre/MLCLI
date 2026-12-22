@@ -37,6 +37,31 @@ class DatasetError(MLCLIError):
         super().__init__(message, **kwargs)
 
 
+class DatasetValidationError(DatasetError):
+    """An uploaded or referenced dataset failed validation."""
+
+    def __init__(self, message: str, *, validation=None, **kwargs):
+        kwargs.setdefault("stage", "dataset_validation")
+        super().__init__(message, **kwargs)
+        self.validation = validation
+
+
+class DatasetNotFoundError(DatasetError):
+    """A managed dataset or one of its versions does not exist."""
+
+    def __init__(self, message: str, **kwargs):
+        kwargs.setdefault("stage", "dataset_management")
+        super().__init__(message, **kwargs)
+
+
+class DatasetVersionError(DatasetError):
+    """An invalid dataset version was requested."""
+
+    def __init__(self, message: str, **kwargs):
+        kwargs.setdefault("stage", "dataset_management")
+        super().__init__(message, **kwargs)
+
+
 class PreprocessingError(MLCLIError):
     """Feature engineering or preprocessing failed."""
 

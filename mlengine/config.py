@@ -22,9 +22,13 @@ class ExperimentConfig:
     task:
         ``"classification"``, ``"regression"`` or ``"auto"`` (infer from target).
     dataset:
-        Path to a CSV file.
+        Path to a CSV file or the name of a managed dataset
+        (``"customer_churn"`` or ``"customer_churn@v2"``).
     target:
         Name of the target column.
+    dataset_version:
+        Optional version of a managed dataset to use. Ignored for plain
+        file paths (and rejected when the dataset is an existing file).
     test_size:
         Fraction of rows reserved for testing (0 < test_size < 1).
     metric:
@@ -53,6 +57,7 @@ class ExperimentConfig:
     random_state: int = 42
     output_dir: str = "saved_models"
     save_model: bool = True
+    dataset_version: int | None = None
     # Preprocessing options
     numeric_strategy: str = "mean"
     categorical_strategy: str = "most_frequent"
@@ -118,6 +123,16 @@ class ExperimentConfig:
             raise ConfigurationError("max_text_features must be a positive integer.")
         if not isinstance(self.save_model, bool):
             raise ConfigurationError("save_model must be a boolean.")
+
+        if self.dataset_version is not None:
+            if (
+                isinstance(self.dataset_version, bool)
+                or not isinstance(self.dataset_version, int)
+                or self.dataset_version < 1
+            ):
+                raise ConfigurationError(
+                    "dataset_version must be a positive integer or None."
+                )
 
         if self.model_names is not None:
             if isinstance(self.model_names, str):

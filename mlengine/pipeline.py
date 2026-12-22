@@ -15,9 +15,16 @@ from sklearn.preprocessing import LabelEncoder
 
 from .config import ExperimentConfig
 from .data import DataLoader
+from .datasets import (
+    DatasetStore,
+    is_valid_dataset_name,
+    parse_dataset_reference,
+    parse_version,
+)
 from .errors import (
     ConfigurationError,
     DatasetError,
+    DatasetNotFoundError,
     MLCLIError,
     PipelineError,
     PredictionError,
@@ -79,6 +86,47 @@ class MLCLIPipeline:
         else:
             duration = timer.stop_stage(name)
             self.logger.stage_end(name, status="success", duration_seconds=duration)
+
+    def _resolve_dataset_path(self) -> str:
+        """Resolve a plain CSV path or a managed dataset reference."""
+        dataset = str(self.config.dataset)
+        version = getattr(self.config, "dataset_version", None)
+        explicit_version = parse_version(version) if version is not None else None
+
+        if os.path.isfile(dataset):
+            if explicit_version is not None:
+                raise ConfigurationError(
+                    "dataset_version can only be used with a managed dataset name, "
+                    "not a direct file path."
+                )
+            return dataset
+
+        ref_name, ref_version = parse_dataset_reference(dataset)
+        requested_version = explicit_version if explicit_version is not None else ref_version
+
+        # Only consult the managed store when the reference could be a managed
+        # dataset name. Missing plain paths still flow through DataLoader so
+        # the familiar "Dataset file not found" error is preserved.
+        if not is_valid_dataset_name(ref_name):
+            if requested_version is not None:
+                raise DatasetNotFoundError(
+                    f"Managed dataset {dataset!r} not found."
+                )
+            return dataset
+
+        try:
+            record = DatasetStore().get(ref_name, requested_version)
+        except DatasetNotFoundError:
+            if requested_version is not None:
+                raise
+            return dataset
+        self.logger.log(
+            "managed_dataset_resolved",
+            dataset=record.name,
+            version=record.version,
+            path=record.path,
+        )
+        return record.path
 
     def _resolve_task(self, target_series: pd.Series, numeric_target: bool) -> str:
         task = self.config.task
@@ -161,7 +209,9 @@ class MLCLIPipeline:
 
         try:
             with self._stage("data_loading", timer, dataset=config.dataset):
-                loaded = DataLoader(config.target).load(config.dataset)
+                dataset_path = self._resolve_dataset_path()
+                loaded = DataLoader(config.target).load(dataset_path)
+                loaded.summary["resolved_dataset_path"] = dataset_path
                 self.logger.log(
                     "dataset_loaded",
                     rows=loaded.summary["n_rows_used"],

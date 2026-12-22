@@ -5,7 +5,14 @@ import os
 import seaborn as sns
 import matplotlib.pyplot as plt
 
-from MLtool import ExperimentConfig, MLCLIPipeline
+from MLtool import (
+    DatasetStore,
+    ExperimentConfig,
+    MLCLIPipeline,
+    detect_targets,
+    profile_dataframe,
+    validate_csv,
+)
 from Datatool import DataTool
 
 # ----- ML pipeline runner -----
@@ -130,6 +137,94 @@ def run_data(df, target, api_key, temperature, top_n):
     return dt, info, corr
 
 
+# ----- Managed dataset profile runner -----
+def run_dataset_profile(uploaded):
+    raw = uploaded.getvalue()
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".csv") as tmp:
+        tmp.write(raw)
+        tmp_path = tmp.name
+
+    try:
+        validation = validate_csv(tmp_path)
+        if not validation.valid:
+            st.error("Dataset validation failed")
+            st.json(validation.to_dict())
+            return
+
+        df = pd.read_csv(tmp_path)
+        candidates = detect_targets(df)
+        profile = profile_dataframe(df, targets=candidates)
+        summary = profile["summary"]
+
+        title = getattr(uploaded, "name", "dataset.csv")
+        st.subheader(title)
+        st.write(f"**{summary['rows']:,} rows · {summary['columns']} columns**")
+        st.success("Validated")
+
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("Features", summary["features"])
+        col2.metric("Missing values", f"{summary['missing_pct']:.0f}%")
+        col3.metric("Duplicate rows", summary["duplicate_rows"])
+        target_classes = summary.get("target_classes")
+        col4.metric("Target classes", target_classes if target_classes is not None else "—")
+
+        st.subheader("Detected columns")
+        columns_df = pd.DataFrame(
+            [
+                {
+                    "Column": name,
+                    "Type": info["type"],
+                    "Missing": f"{info['missing_pct']:.0f}%",
+                    "Unique": info["unique_count"],
+                }
+                for name, info in profile["columns"].items()
+            ]
+        )
+        st.dataframe(columns_df, use_container_width=True)
+
+        if candidates:
+            st.subheader("Possible target columns")
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Column": candidate.column,
+                            "Task": candidate.task,
+                            "Confidence": round(candidate.confidence, 2),
+                            "Reasons": "; ".join(candidate.reasons),
+                        }
+                        for candidate in candidates
+                    ]
+                ),
+                use_container_width=True,
+            )
+
+        st.subheader("Preview")
+        st.dataframe(df.head(10), use_container_width=True)
+
+        if "saved_dataset" in st.session_state:
+            saved = st.session_state.saved_dataset
+            st.info(
+                f"Saved `{saved['name']}` as {saved['version_label']} "
+                f"(SHA-256 `{saved['sha256'][:12]}…`)"
+            )
+
+        if st.button("💾 Save to managed dataset store"):
+            store = DatasetStore()
+            record = store.upload(
+                tmp_path,
+                name=getattr(uploaded, "name", "dataset").rsplit(".", 1)[0],
+            )
+            st.session_state.saved_dataset = record.to_dict()
+            st.success(
+                f"Uploaded `{record.name}` {record.version_label} "
+                f"({record.row_count:,} rows, {record.size_bytes:,} bytes)"
+            )
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
 def main():
     st.set_page_config(page_title="ML & Data Tool GUI", layout="wide")
     st.title("🚀 ML & Data Automation GUI")
@@ -151,7 +246,7 @@ def main():
     st.sidebar.info("If left blank, uses GROQ_API / GROQ_API_KEY environment variable.")
     temperature = st.sidebar.slider("🌡️ Temperature", 0.0, 1.0, 0.7, help="LLM temperature")
     uploaded = st.sidebar.file_uploader("📂 Upload CSV", type=["csv"])
-    mode = st.sidebar.radio("⚙️ Mode", ["ML Pipeline", "Data Analysis"])
+    mode = st.sidebar.radio("⚙️ Mode", ["ML Pipeline", "Data Analysis", "Dataset Profile"])
 
     # ML Pipeline settings
     if mode == "ML Pipeline":
@@ -159,13 +254,21 @@ def main():
         run_ml_btn = st.sidebar.button("▶️ Run ML Pipeline")
 
     # Data Analysis settings
-    else:
+    elif mode == "Data Analysis":
         top_n = st.sidebar.slider("🔍 Top N Features", 3, 15, 5)
         show_summary = st.sidebar.checkbox("🤖 Show LLM Summary", value=True)
         run_data_btn = st.sidebar.button("▶️ Run Data Analysis")
 
+    # Dataset profiling settings (no LLM required)
+    else:
+        st.sidebar.info("Validate, profile and preview the uploaded dataset.")
+
     # when a file is uploaded
     if uploaded:
+        if mode == "Dataset Profile":
+            run_dataset_profile(uploaded)
+            return
+
         df = pd.read_csv(uploaded)
         target = st.sidebar.selectbox("🎯 Target Column", df.columns)
 
