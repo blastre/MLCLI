@@ -1,6 +1,7 @@
 import os
 os.environ["LIGHTGBM_VERBOSITY"] = "0"
 
+import importlib
 import json
 import warnings
 import logging
@@ -45,7 +46,17 @@ def start():
     click.echo("    -t, --test-size FLOAT   Test split fraction (default: 0.2)")
     click.echo("    -m, --metric TEXT       Optimization metric (optional)")
     click.echo("    -o, --output-dir TEXT   Directory to save models (default: saved_models)")
-    click.echo("    -V, --dataset-version   Version of a managed dataset (optional)\n")
+    click.echo("    -V, --dataset-version   Version of a managed dataset (optional)")
+    click.echo("    --model / --models      Model name(s): logistic_regression, svm, random_forest,")
+    click.echo("                            gradient_boosting, linear_regression, xgboost, lightgbm, pytorch_mlp")
+    click.echo("    --model-params JSON     Hyperparameters (JSON object)")
+    click.echo("    --param-grid JSON       Hyperparameter search grid (JSON object)")
+    click.echo("    --hpo-strategy TEXT     Hyperparameter optimization: none | grid | random")
+    click.echo("    --early-stopping        Enable early stopping where supported")
+    click.echo("    --early-stopping-metric Metric monitored for early stopping")
+    click.echo("    --custom-metric SPEC    Custom metric as module:function (repeatable)")
+    click.echo("    --cv-folds INT          Cross-validation folds (default: 5)")
+    click.echo("    --random-state INT      Reproducible random seed (default: 42)\n")
 
     click.secho("data-run", fg="green", bold=True)
     click.echo("  Analyze & visualize your dataset with LLM support.")
@@ -168,6 +179,26 @@ def start():
 )
 @click.option("--max-text-features", type=int, default=100, show_default=True)
 @click.option("--interaction-features", is_flag=True, default=False, help="Add pairwise numeric interactions")
+@click.option("--model", "--models", "model_names", multiple=True, help="Model name(s) to evaluate (repeatable or comma-separated)")
+@click.option("--model-params", "--hyperparameters", "model_params_json", default=None, help="Model hyperparameters as JSON")
+@click.option("--param-grid", "--hyperparameter-grid", "param_grid_json", default=None, help="Hyperparameter search grid as JSON")
+@click.option(
+    "--hpo-strategy",
+    "--optimization",
+    "--optimization-strategy",
+    "hpo_strategy",
+    type=click.Choice(["none", "grid", "random"]),
+    default="none",
+    show_default=True,
+    help="Hyperparameter optimization strategy",
+)
+@click.option("--hpo-iterations", "--optimization-iterations", "hpo_iterations", type=int, default=10, show_default=True)
+@click.option("--early-stopping/--no-early-stopping", default=False, show_default=True, help="Enable early stopping where applicable")
+@click.option("--early-stopping-rounds", "--early-stopping-patience", type=int, default=10, show_default=True)
+@click.option("--early-stopping-metric", default=None, help="Metric monitored for early stopping (default: backend loss)")
+@click.option("--cv-folds", "--cv", type=int, default=5, show_default=True)
+@click.option("--random-state", "--seed", "random_state", type=int, default=42, show_default=True)
+@click.option("--custom-metric", "custom_metric_specs", multiple=True, help="Custom metric as module:function (repeatable)")
 def ml_run(
     data,
     target,
@@ -197,42 +228,107 @@ def ml_run(
     text_vectorizer,
     max_text_features,
     interaction_features,
+    model_names,
+    model_params_json,
+    param_grid_json,
+    hpo_strategy,
+    hpo_iterations,
+    early_stopping,
+    early_stopping_rounds,
+    early_stopping_metric,
+    cv_folds,
+    random_state,
+    custom_metric_specs,
 ):
     os.makedirs(output_dir, exist_ok=True)
+
+    def _parse_json_option(raw, option_name):
+        if raw is None:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except Exception as exc:
+            raise click.ClickException(f"{option_name} must be valid JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise click.ClickException(f"{option_name} must be a JSON object.")
+        return parsed
+
+    model_params = _parse_json_option(model_params_json, "--model-params")
+    param_grid = _parse_json_option(param_grid_json, "--param-grid")
+
+    parsed_models: list[str] = []
+    for raw_name in model_names or ():
+        for part in str(raw_name).split(","):
+            if part.strip():
+                parsed_models.append(part.strip())
+
+    custom_metrics = None
+    if custom_metric_specs:
+        custom_metrics = {}
+        for spec in custom_metric_specs:
+            try:
+                if "=" in spec and ":" in spec and spec.index("=") < spec.index(":"):
+                    name, target_spec = spec.split("=", 1)
+                    name = name.strip()
+                else:
+                    name, target_spec = None, spec
+                module_name, func_name = target_spec.split(":", 1)
+                module = importlib.import_module(module_name.strip())
+                func = getattr(module, func_name.strip())
+                custom_metrics[name or getattr(func, "__name__", "custom_metric")] = func
+            except Exception as exc:
+                raise click.ClickException(
+                    f"Could not load custom metric {spec!r}: {exc}"
+                ) from exc
+
     click.secho(
         f"[ML engine] test_size={test_size}, metric={metric or 'auto'}",
         fg="cyan", bold=True
     )
 
-    config = ExperimentConfig(
-        task="auto",
-        dataset=data,
-        dataset_version=dataset_version,
-        target=target,
-        test_size=test_size,
-        metric=metric,
-        output_dir=output_dir,
-        save_model=True,
-        numeric_strategy=numeric_strategy,
-        categorical_strategy=categorical_strategy,
-        categorical_encoding=categorical_encoding,
-        numeric_scaler=numeric_scaler,
-        scale_numeric=scale_numeric,
-        duplicate_strategy=duplicate_strategy,
-        outlier_method=outlier_method,
-        outlier_action=outlier_action,
-        outlier_threshold=outlier_threshold,
-        feature_selection=feature_selection,
-        feature_selection_k=feature_selection_k,
-        feature_selection_threshold=feature_selection_threshold,
-        imbalance_strategy=imbalance_strategy,
-        extract_date_features=extract_date_features,
-        date_cyclical_features=date_cyclical_features,
-        text_features=text_features,
-        text_vectorizer=text_vectorizer,
-        max_text_features=max_text_features,
-        interaction_features=interaction_features,
-    )
+    try:
+        config = ExperimentConfig(
+            task="auto",
+            dataset=data,
+            dataset_version=dataset_version,
+            target=target,
+            test_size=test_size,
+            metric=metric,
+            output_dir=output_dir,
+            save_model=True,
+            numeric_strategy=numeric_strategy,
+            categorical_strategy=categorical_strategy,
+            categorical_encoding=categorical_encoding,
+            numeric_scaler=numeric_scaler,
+            scale_numeric=scale_numeric,
+            duplicate_strategy=duplicate_strategy,
+            outlier_method=outlier_method,
+            outlier_action=outlier_action,
+            outlier_threshold=outlier_threshold,
+            feature_selection=feature_selection,
+            feature_selection_k=feature_selection_k,
+            feature_selection_threshold=feature_selection_threshold,
+            imbalance_strategy=imbalance_strategy,
+            extract_date_features=extract_date_features,
+            date_cyclical_features=date_cyclical_features,
+            text_features=text_features,
+            text_vectorizer=text_vectorizer,
+            max_text_features=max_text_features,
+            interaction_features=interaction_features,
+            model_names=parsed_models or None,
+            model_params=model_params,
+            param_grid=param_grid,
+            hpo_strategy=hpo_strategy,
+            hpo_iterations=hpo_iterations,
+            early_stopping=early_stopping,
+            early_stopping_rounds=early_stopping_rounds,
+            early_stopping_metric=early_stopping_metric,
+            cv_folds=cv_folds,
+            random_state=random_state,
+            custom_metrics=custom_metrics,
+        )
+    except MLCLIError as exc:
+        raise click.ClickException(str(exc)) from exc
     pipe = MLCLIPipeline(config)
     with click.progressbar(
         length=1,
@@ -285,8 +381,24 @@ def ml_run(
 
     click.secho("\nModel Selection:", fg="bright_cyan", bold=True)
     click.echo(f"- Selected Model: {res.model_name}")
+    if res.model_category:
+        click.echo(f"- Category: {res.model_category}")
+    if res.backend:
+        click.echo(f"- Backend: {res.backend}")
+    click.echo(f"- Random Seed: {res.random_state}")
     for name, score in res.candidate_scores.items():
-        click.echo(f"  - {name}: {score:.4f}")
+        cv_info = res.cv_results.get(name, {})
+        std = cv_info.get("std_score")
+        if std is not None:
+            click.echo(f"  - {name}: {score:.4f} (+/- {std:.4f})")
+        else:
+            click.echo(f"  - {name}: {score:.4f}")
+    if res.best_params:
+        click.echo(f"- Best Hyperparameters: {res.best_params}")
+    if res.early_stopping and res.early_stopping.get("applicable"):
+        enabled = res.early_stopping.get("enabled")
+        stopped = res.early_stopping.get("stopped_early")
+        click.echo(f"- Early Stopping: enabled={enabled}, stopped_early={stopped}")
 
     click.secho("\nFinal Metrics:", fg="bright_yellow", bold=True)
     for metric_name, value in res.metrics.items():

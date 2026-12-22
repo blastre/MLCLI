@@ -24,8 +24,20 @@ class Metrics(dict):
 def _to_builtin(value: Any) -> Any:
     if isinstance(value, dict):
         return {str(k): _to_builtin(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, (list, tuple, set)):
         return [_to_builtin(v) for v in value]
+    if callable(value):
+        return getattr(value, "__name__", str(value))
+    if hasattr(value, "to_dict") and not isinstance(value, type):
+        try:
+            return _to_builtin(value.to_dict())
+        except Exception:
+            pass
+    if hasattr(value, "tolist"):
+        try:
+            return _to_builtin(value.tolist())
+        except Exception:
+            pass
     if hasattr(value, "item"):
         try:
             return value.item()
@@ -411,6 +423,89 @@ class PreprocessingResult:
         }
 
 
+class TrialResult(dict):
+    """One hyperparameter configuration evaluated during optimization.
+
+    Behaves as both a mapping and an object with attribute access so callers
+    can use ``trial["score"]`` or ``trial.score`` interchangeably.
+    """
+
+    def __init__(
+        self,
+        params: dict[str, Any] | None = None,
+        score: float | None = None,
+        mean_score: float | None = None,
+        std_score: float | None = None,
+        fold_scores: list[float] | None = None,
+        error: str | None = None,
+        **extra: Any,
+    ) -> None:
+        super().__init__(
+            params=dict(params or {}),
+            score=score,
+            mean_score=mean_score,
+            std_score=std_score,
+            fold_scores=list(fold_scores or []),
+            error=error,
+            **extra,
+        )
+
+    def __getattr__(self, item: str) -> Any:
+        try:
+            return self[item]
+        except KeyError as exc:
+            raise AttributeError(item) from exc
+
+    def to_dict(self) -> dict[str, Any]:
+        return _to_builtin(dict(self))
+
+
+@dataclass
+class OptimizationResult:
+    """Outcome of a hyperparameter optimization run for one model."""
+
+    model_name: str | None = None
+    strategy: str = "none"
+    metric: str | None = None
+    greater_is_better: bool = True
+    best_params: dict[str, Any] = field(default_factory=dict)
+    best_score: float | None = None
+    trials: list[dict[str, Any]] = field(default_factory=list)
+    n_trials: int = 0
+    successful_trials: int = 0
+    failed_trials: int = 0
+    search_space: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model_name": self.model_name,
+            "strategy": self.strategy,
+            "metric": self.metric,
+            "greater_is_better": self.greater_is_better,
+            "best_params": _to_builtin(self.best_params),
+            "best_score": _to_builtin(self.best_score),
+            "trials": _to_builtin(self.trials),
+            "n_trials": self.n_trials,
+            "successful_trials": self.successful_trials,
+            "failed_trials": self.failed_trials,
+            "search_space": _to_builtin(self.search_space),
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        return self.to_dict()[key]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.to_dict().get(key, default)
+
+    @property
+    def best_params_(self) -> dict[str, Any]:
+        return dict(self.best_params)
+
+    @property
+    def best_score_(self) -> float | None:
+        return self.best_score
+
+
 @dataclass
 class TrainerResult:
     """Outcome of model selection and fitting."""
@@ -421,14 +516,39 @@ class TrainerResult:
     best_cv_score: float | None = None
     candidate_scores: dict[str, float] = field(default_factory=dict)
     metric: str | None = None
+    best_params: dict[str, Any] = field(default_factory=dict)
+    cv_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    cv_scores: dict[str, list[float]] = field(default_factory=dict)
+    optimization_result: Any = None
+    early_stopping: dict[str, Any] = field(default_factory=dict)
+    model_category: str | None = None
+    backend: str | None = None
+    metric_greater_is_better: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        optimization = self.optimization_result
+        if hasattr(optimization, "to_dict"):
+            optimization = optimization.to_dict()
+        # optimization_result may be a per-model mapping.
+        if isinstance(optimization, dict):
+            optimization = {
+                str(k): (v.to_dict() if hasattr(v, "to_dict") else _to_builtin(v))
+                for k, v in optimization.items()
+            }
         return {
             "model_name": self.model_name,
             "task": self.task,
             "best_cv_score": self.best_cv_score,
             "candidate_scores": dict(self.candidate_scores),
             "metric": self.metric,
+            "best_params": _to_builtin(self.best_params),
+            "cv_results": _to_builtin(self.cv_results),
+            "cv_scores": _to_builtin(self.cv_scores),
+            "optimization_result": _to_builtin(optimization),
+            "early_stopping": _to_builtin(self.early_stopping),
+            "model_category": self.model_category,
+            "backend": self.backend,
+            "metric_greater_is_better": self.metric_greater_is_better,
         }
 
 
@@ -451,6 +571,23 @@ class PipelineResult:
     artifact_path: str | None = None
     logs: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
+    best_params: dict[str, Any] = field(default_factory=dict)
+    cv_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    cv_scores: dict[str, list[float]] = field(default_factory=dict)
+    optimization_result: dict[str, Any] | None = None
+    early_stopping: dict[str, Any] = field(default_factory=dict)
+    model_category: str | None = None
+    backend: str | None = None
+    custom_metrics: list[str] = field(default_factory=list)
+    random_state: int | None = None
+
+    @property
+    def seed(self) -> int | None:
+        return self.random_state
+
+    @property
+    def best_params_(self) -> dict[str, Any]:
+        return dict(self.best_params)
 
     @property
     def preprocessing_report(self) -> str:
@@ -475,14 +612,23 @@ class PipelineResult:
             "preprocessing_report": self.preprocessing_report,
             "feature_importance": _to_builtin(self.feature_importance),
             "execution_time": self.execution_time.to_dict() if self.execution_time else None,
-            "config": self.config.to_dict() if hasattr(self.config, "to_dict") else _to_builtin(self.config),
+            "config": _to_builtin(self.config.to_dict()) if hasattr(self.config, "to_dict") else _to_builtin(self.config),
             "model_name": self.model_name,
             "feature_names": list(self.feature_names),
             "candidate_scores": _to_builtin(self.candidate_scores),
             "data_summary": _to_builtin(self.data_summary),
             "artifact_path": self.artifact_path,
-            "logs": self.logs,
+            "logs": _to_builtin(self.logs),
             "error": self.error,
+            "best_params": _to_builtin(self.best_params),
+            "cv_results": _to_builtin(self.cv_results),
+            "cv_scores": _to_builtin(self.cv_scores),
+            "optimization_result": _to_builtin(self.optimization_result),
+            "early_stopping": _to_builtin(self.early_stopping),
+            "model_category": self.model_category,
+            "backend": self.backend,
+            "custom_metrics": list(self.custom_metrics),
+            "random_state": self.random_state,
         }
         if include_model:
             data["model"] = self.model

@@ -45,11 +45,18 @@ loaded = MLCLIPipeline.from_artifact(result.artifact_path)
 | `mlengine/datasets.py` | Managed dataset resources: upload, validation, profiling, target detection, preview, versioning and metadata |
 | `mlengine/preprocessing.py` | Configurable feature engineering, missing-value handling, encoding, scaling, outlier handling, feature selection and inspectable reports |
 | `mlengine/imbalance.py` | Class imbalance handling applied to training data only (`class_weight`, oversampling, undersampling, SMOTE) |
-| `mlengine/training.py` | Candidate models, cross-validation selection, feature importance |
-| `mlengine/evaluation.py` | Consistent classification/regression metrics |
+| `mlengine/model_interface.py` | Common `BaseModel` interface and scikit-learn/XGBoost/LightGBM wrappers |
+| `mlengine/pytorch_model.py` | PyTorch MLP deep-learning model (lazy optional import) |
+| `mlengine/models.py` | Model registry/catalog, selection and availability helpers |
+| `mlengine/validation.py` | Deterministic k-fold cross-validation built on the common interface |
+| `mlengine/optimization.py` | Grid and random hyperparameter optimization with CV scoring |
+| `mlengine/metrics.py` | Metric registry, built-in metrics and custom metric resolution |
+| `mlengine/reproducibility.py` | Centralized random seed control across backends |
+| `mlengine/training.py` | Candidate models, cross-validation/HPO selection, early stopping, feature importance |
+| `mlengine/evaluation.py` | Consistent classification/regression metrics plus custom metrics |
 | `mlengine/prediction.py` | Prediction and probability inference |
 | `mlengine/pipeline.py` | `MLCLIPipeline` orchestrating all stages |
-| `mlengine/result.py` | `PipelineResult`, `PreprocessingResult`, `ExecutionTimer`, `Metrics` |
+| `mlengine/result.py` | `PipelineResult`, `PreprocessingResult`, `ExecutionTimer`, `Metrics`, optimization results |
 | `mlengine/errors.py` | Meaningful domain errors per stage |
 | `mlengine/logging_utils.py` | Structured JSON logs for every stage |
 
@@ -224,6 +231,177 @@ python Click.py ml-run data.csv churn \
   --imbalance-strategy oversample
 ```
 
+## Models, optimization and evaluation (Milestone 4)
+
+The ML engine exposes one common model interface across scikit-learn,
+XGBoost, LightGBM and PyTorch. Every model supports `fit`, `predict`,
+optional `predict_proba`, `get_params`/`set_params`, `clone`, feature
+importance when available and early-stopping metadata.
+
+### Model catalog
+
+| Category | Models |
+| --- | --- |
+| Classification | `logistic_regression`, `random_forest`, `svm`, `gradient_boosting` |
+| Regression | `linear_regression`, `ridge`, `random_forest`, `gradient_boosting`, `extra_trees` |
+| Advanced | `xgboost`, `lightgbm` (both classification and regression) |
+| Deep learning | `pytorch_mlp` (binary/multiclass classification and regression) |
+
+`xgboost`, `lightgbm` and `torch` are optional runtime backends: the model
+catalog still lists them, while selecting one without the package installed
+produces a clear error. Use `available_models()` to see which backends are
+installed.
+
+```python
+from mlengine import (
+    available_models,
+    cross_validate_model,
+    get_model,
+    list_models,
+    register_model,
+    set_random_seed,
+)
+
+list_models(task="classification")
+available_models()
+model = get_model("gradient_boosting", task="classification", random_state=42)
+cv = cross_validate_model(model, X_train, y_train, cv_folds=5, metric="f1")
+
+set_random_seed(42)  # seeds Python, NumPy and PyTorch
+```
+
+Custom models can be added with `register_model(name, factory, tasks=...,
+category=..., backend=..., aliases=...)`; factories receive `task`,
+`random_state` and early-stopping options.
+
+### Model selection and hyperparameters
+
+`ExperimentConfig` accepts model names, common or per-model hyperparameters,
+and cross-validation settings:
+
+```python
+config = ExperimentConfig(
+    task="classification",
+    dataset="customer_churn.csv",
+    target="churn",
+    model_names=["logistic_regression", "random_forest", "xgboost"],
+    model_params={                       # common or per-model mapping
+        "logistic_regression": {"C": 1.0},
+        "random_forest": {"n_estimators": 200, "max_depth": 8},
+    },
+    cv_folds=5,
+    random_state=42,
+)
+result = MLCLIPipeline(config).run()
+
+result.model              # fitted BaseModel wrapper
+result.model_name         # selected model, e.g. "random_forest"
+result.model_category     # classification | regression | advanced | deep_learning
+result.backend            # sklearn | xgboost | lightgbm | pytorch
+result.best_params
+result.cv_results         # per-model mean/std/fold scores and best params
+result.candidate_scores
+```
+
+Aliases such as `hyperparameters`, `model`, `models`, `seed` and
+`random_seed` are accepted.
+
+### Hyperparameter optimization
+
+Grid and random search use deterministic cross-validation scoring. Direction
+is metric-aware (for example `rmse`/`mae`/`mse` are minimized and `r2`/`f1`
+maximized).
+
+```python
+config = ExperimentConfig(
+    task="classification",
+    dataset="customer_churn.csv",
+    target="churn",
+    model_names=["random_forest"],
+    param_grid={"n_estimators": [100, 200], "max_depth": [None, 5, 10]},
+    hpo_strategy="grid",                 # none | grid | random
+    hpo_iterations=10,                   # used by random search
+    random_state=42,
+)
+result = MLCLIPipeline(config).run()
+result.optimization_result.best_params
+result.optimization_result.trials[0]["score"]
+```
+
+Per-model grids are supported too:
+`param_grid={"random_forest": {...}, "xgboost": {...}}`. The lower-level
+API is available through `HyperparameterOptimizer`, `optimize_hyperparameters`,
+`grid_search` and `random_search`.
+
+### Early stopping
+
+Set `early_stopping=True` to enable validation-based stopping where the
+backend supports it. Unsupported models report `applicable=False` gracefully.
+
+- scikit-learn `GradientBoosting*` uses `n_iter_no_change`/`validation_fraction`.
+- `HistGradientBoosting*` uses `early_stopping=True` and iterative validation.
+- XGBoost and LightGBM use an internal validation split with early-stopping
+  rounds.
+- `pytorch_mlp` restores the best validation weights/epoch.
+
+`early_stopping_rounds` (alias `early_stopping_patience`),
+`early_stopping_metric` and `early_stopping_validation_fraction` are
+configurable. `result.early_stopping` reports applicability, whether stopping
+occurred, iterations/epochs run, best iteration/epoch and monitored metric.
+
+### Custom evaluation metrics
+
+Custom metrics are callables with signature `(y_true, y_pred)`. Declare them
+via `custom_metrics` or register them globally, then use them as `metric`
+(including for model selection/HPO):
+
+```python
+from sklearn.metrics import balanced_accuracy_score
+from mlengine import MetricSpec, register_metric
+
+def balanced_accuracy(y_true, y_pred):
+    return balanced_accuracy_score(y_true, y_pred)
+
+register_metric(
+    "balanced_accuracy",
+    balanced_accuracy,
+    greater_is_better=True,
+)
+
+config = ExperimentConfig(
+    task="classification",
+    dataset="customer_churn.csv",
+    target="churn",
+    metric="balanced_accuracy",
+    custom_metrics={
+        "balanced_accuracy": (balanced_accuracy, True),
+        "log_loss_proba": {
+            "func": lambda yt, proba: 0.0,
+            "requires_proba": True,
+            "greater_is_better": False,
+        },
+    },
+)
+```
+
+A custom metric can also be passed directly as a callable to `metric=...`,
+can be a `MetricSpec`, or a `(func, greater_is_better)` tuple. Metrics with
+`requires_proba=True` receive predicted probabilities instead of labels.
+`result.metrics` includes built-in metrics plus every custom metric.
+
+### CLI additions
+
+```bash
+python Click.py ml-run data.csv churn \
+  --model logistic_regression --model random_forest \
+  --param-grid '{"random_forest": {"n_estimators": [100, 200], "max_depth": [null, 8]}}' \
+  --hpo-strategy grid --early-stopping --cv-folds 5 --random-state 42
+
+python Click.py ml-run data.csv churn \
+  --model xgboost --model-params '{"n_estimators": 200}' \
+  --early-stopping --early-stopping-metric roc_auc --metric roc_auc
+```
+
 ## Tests
 
 ```bash
@@ -246,5 +424,6 @@ streamlit run app.py
 ```
 
 ## 🧰 Tech Stack
-Core engine: scikit-learn, pandas, numpy, joblib <br>
+Core engine: scikit-learn, pandas, numpy, scipy, joblib <br>
+Model backends: scikit-learn, optional XGBoost, LightGBM and PyTorch <br>
 Optional components: Click, Streamlit, Dask, Groq, plotext

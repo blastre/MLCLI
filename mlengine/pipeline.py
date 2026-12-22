@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import pickle
+from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Iterator
@@ -32,7 +34,9 @@ from .errors import (
 from .evaluation import ModelEvaluator
 from .imbalance import ClassImbalanceHandler
 from .logging_utils import StageLogger
+from .metrics import resolve_metric
 from .prediction import Predictor, coerce_prediction_input
+from .reproducibility import set_random_seed
 from .preprocessing import (
     DataPreprocessor,
     build_preprocessor_from_config,
@@ -40,6 +44,79 @@ from .preprocessing import (
 )
 from .result import ExecutionTimer, PipelineResult, PreprocessingResult
 from .training import ModelTrainer, extract_feature_importance
+
+
+def _is_picklable(value: Any) -> bool:
+    try:
+        pickle.dumps(value)
+        return True
+    except Exception:
+        return False
+
+
+def _sanitize_picklable(value: Any) -> Any:
+    """Recursively make a value picklable for artifact storage."""
+    if _is_picklable(value):
+        return value
+    if isinstance(value, Mapping):
+        sanitized: dict[Any, Any] = {}
+        for key, item in value.items():
+            safe_key = key if _is_picklable(key) else _sanitize_picklable(key)
+            sanitized[safe_key] = _sanitize_picklable(item)
+        return sanitized
+    if isinstance(value, list):
+        return [_sanitize_picklable(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_picklable(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return type(value)(_sanitize_picklable(item) for item in value)
+    if callable(value):
+        return getattr(value, "__name__", type(value).__name__)
+    return repr(value)
+
+
+def _sanitize_artifact_config(
+    config: ExperimentConfig, task: str
+) -> dict[str, Any]:
+    """Return a picklable config dict that still validates on reload."""
+    data = config.to_dict()
+    default_metric = "f1" if task == "classification" else "r2"
+    custom = data.get("custom_metrics")
+    if isinstance(custom, Mapping):
+        safe_custom = {
+            key: value
+            for key, value in custom.items()
+            if _is_picklable(key) and _is_picklable(value)
+        }
+        data["custom_metrics"] = safe_custom or None
+    elif custom is not None and not _is_picklable(custom):
+        data["custom_metrics"] = None
+
+    metric = data.get("metric")
+    if metric is not None:
+        if not _is_picklable(metric):
+            metric = None
+        else:
+            try:
+                resolve_metric(
+                    metric,
+                    custom_metrics=data.get("custom_metrics"),
+                    task=task if task in ("classification", "regression") else None,
+                )
+            except Exception:
+                metric = None
+        data["metric"] = metric if metric is not None else default_metric
+
+    data = _sanitize_picklable(data)
+    try:
+        ExperimentConfig(**data)
+        if not _is_picklable(data):
+            raise ValueError("Sanitized configuration is not picklable.")
+    except Exception:
+        data["custom_metrics"] = None
+        data["metric"] = default_metric
+        data = _sanitize_picklable(data)
+    return data
 
 
 class MLCLIPipeline:
@@ -68,6 +145,7 @@ class MLCLIPipeline:
         self.feature_names: list[str] = []
         self.model_name: str | None = None
         self.metrics: dict[str, Any] = {}
+        self.best_params: dict[str, Any] = {}
         self.result: PipelineResult | None = None
         self._predictor: Predictor | None = None
 
@@ -211,6 +289,7 @@ class MLCLIPipeline:
         """Run data loading, preprocessing, training, evaluation and saving."""
         config = self.config
         timer = ExecutionTimer()
+        set_random_seed(config.random_state)
         self.logger.log(
             "pipeline_started",
             task=config.task,
@@ -260,19 +339,26 @@ class MLCLIPipeline:
                 )
                 self.task = task
 
-            metric = config.metric
-            if metric is None:
-                metric = "r2" if task == "regression" else "f1"
-            elif (
-                task == "classification" and metric not in
-                ("accuracy", "precision", "recall", "f1", "roc_auc")
-            ) or (
-                task == "regression" and metric not in ("r2", "rmse", "mae", "mse")
-            ):
-                raise ConfigurationError(
-                    f"Metric {metric!r} is not valid for task {task!r}."
+            try:
+                metric_spec = resolve_metric(
+                    config.metric,
+                    custom_metrics=config.custom_metric_specs,
+                    task=task,
+                    default="r2" if task == "regression" else "f1",
                 )
-            self.logger.log("task_resolved", task=task, metric=metric)
+            except ConfigurationError:
+                raise
+            except Exception as exc:
+                raise ConfigurationError(
+                    f"Metric {config.metric!r} is not valid for task {task!r}: {exc}"
+                ) from exc
+            metric = metric_spec.name
+            self.logger.log(
+                "task_resolved",
+                task=task,
+                metric=metric,
+                greater_is_better=metric_spec.greater_is_better,
+            )
 
             with self._stage("data_splitting", timer, test_size=config.test_size):
                 X_train, X_test, y_train, y_test, split_info = self._split(
@@ -375,10 +461,12 @@ class MLCLIPipeline:
                 cv_folds=config.cv_folds,
                 metric=metric,
                 candidates=config.model_names,
+                hpo_strategy=config.hpo_strategy,
+                early_stopping=config.early_stopping,
             ):
                 trainer = ModelTrainer(
                     task=task,
-                    metric=metric,
+                    metric=metric_spec,
                     cv_folds=config.cv_folds,
                     random_state=config.random_state,
                     model_names=config.model_names,
@@ -387,21 +475,42 @@ class MLCLIPipeline:
                         if imbalance_info.get("use_class_weight")
                         else None
                     ),
+                    model_params=config.model_params,
+                    param_grid=config.param_grid,
+                    hpo_strategy=config.hpo_strategy,
+                    hpo_iterations=config.hpo_iterations,
+                    early_stopping=config.early_stopping,
+                    early_stopping_rounds=config.early_stopping_rounds,
+                    early_stopping_metric=config.early_stopping_metric,
+                    early_stopping_validation_fraction=(
+                        config.early_stopping_validation_fraction
+                    ),
+                    custom_metrics=config.custom_metric_specs,
+                    cv_shuffle=config.cv_shuffle,
                 )
                 trainer_result = trainer.train(X_train_fit, y_train_fit)
                 self.model = trainer_result.model
                 self.model_name = trainer_result.model_name
+                self.best_params = dict(trainer_result.best_params)
                 self.label_encoder = label_encoder
                 self.logger.log(
                     "training_completed",
                     model_name=trainer_result.model_name,
                     best_cv_score=trainer_result.best_cv_score,
                     candidate_scores=trainer_result.candidate_scores,
+                    best_params=trainer_result.best_params,
+                    model_category=trainer_result.model_category,
+                    backend=trainer_result.backend,
+                    early_stopping=trainer_result.early_stopping,
                     training_rows=int(len(y_train_fit)),
                 )
 
             with self._stage("evaluation", timer, metric=metric):
-                evaluator = ModelEvaluator(task=task, primary_metric=metric)
+                evaluator = ModelEvaluator(
+                    task=task,
+                    primary_metric=metric_spec,
+                    custom_metrics=config.custom_metric_specs,
+                )
                 metrics = evaluator.evaluate(
                     trainer_result.model, X_test_processed, y_test_enc
                 )
@@ -440,6 +549,9 @@ class MLCLIPipeline:
                 status="success",
                 duration_ms=round(timer.total_seconds * 1000, 3),
             )
+            custom_metric_names = sorted(config.custom_metric_specs)
+            if not metric_spec.builtin and metric not in custom_metric_names:
+                custom_metric_names.append(metric)
             result = PipelineResult(
                 status="success",
                 task=task,
@@ -455,6 +567,15 @@ class MLCLIPipeline:
                 data_summary=loaded.summary,
                 artifact_path=artifact_path,
                 logs=list(self.logger.events),
+                best_params=dict(trainer_result.best_params),
+                cv_results=dict(trainer_result.cv_results),
+                cv_scores=dict(trainer_result.cv_scores),
+                optimization_result=trainer_result.optimization_result,
+                early_stopping=dict(trainer_result.early_stopping),
+                model_category=trainer_result.model_category,
+                backend=trainer_result.backend,
+                custom_metrics=custom_metric_names,
+                random_state=config.random_state,
             )
             self.result = result
             return result
@@ -506,9 +627,22 @@ class MLCLIPipeline:
                 "feature_names": list(self.feature_names),
                 "metrics": metrics.to_dict() if hasattr(metrics, "to_dict") else dict(metrics),
                 "feature_importance": feature_importance,
-                "config": self.config.to_dict(),
+                "config": _sanitize_artifact_config(self.config, task),
                 "candidate_scores": dict(trainer_result.candidate_scores),
+                "best_params": dict(trainer_result.best_params),
+                "cv_results": dict(trainer_result.cv_results),
+                "early_stopping": dict(trainer_result.early_stopping),
+                "model_category": trainer_result.model_category,
+                "backend": trainer_result.backend,
+                "random_state": self.config.random_state,
             }
+            if trainer_result.optimization_result is not None:
+                optimization = trainer_result.optimization_result
+                artifact["optimization_result"] = (
+                    optimization.to_dict()
+                    if hasattr(optimization, "to_dict")
+                    else optimization
+                )
             joblib.dump(artifact, path)
             return path
         except Exception as exc:
@@ -563,6 +697,7 @@ class MLCLIPipeline:
         pipeline.label_encoder = artifact.get("label_encoder")
         pipeline.task = artifact.get("task")
         pipeline.model_name = artifact.get("model_name")
+        pipeline.best_params = dict(artifact.get("best_params", {}))
         pipeline.metrics = artifact.get("metrics", {})
         pipeline.feature_names = list(
             artifact.get("feature_names")

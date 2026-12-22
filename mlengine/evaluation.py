@@ -1,4 +1,4 @@
-"""Model evaluation producing structured metrics."""
+"""Model evaluation producing structured metrics, including custom metrics."""
 
 from __future__ import annotations
 
@@ -17,15 +17,46 @@ from sklearn.metrics import (
 )
 
 from .errors import EvaluationError
+from .metrics import (
+    MetricSpec,
+    normalize_custom_metrics,
+    resolve_metric,
+)
 from .result import Metrics
 
 
 class ModelEvaluator:
     """Computes consistent metrics for classification and regression."""
 
-    def __init__(self, task: str, primary_metric: str | None = None):
+    def __init__(
+        self,
+        task: str,
+        primary_metric: str | Any | None = None,
+        custom_metrics: Any = None,
+    ):
         self.task = task
         self.primary_metric = primary_metric
+        self.custom_metrics = normalize_custom_metrics(custom_metrics, task=task)
+
+    def _proba(self, model: Any, X_test: np.ndarray):
+        if not hasattr(model, "predict_proba"):
+            return None
+        try:
+            proba = model.predict_proba(X_test)
+        except Exception:
+            return None
+        if proba is None:
+            return None
+        return np.asarray(proba)
+
+    def _get_proba_strict(self, model: Any, X_test: np.ndarray) -> np.ndarray:
+        proba = self._proba(model, X_test)
+        if proba is None:
+            raise EvaluationError(
+                f"Model {type(model).__name__} does not support predict_proba "
+                "required by the selected metric."
+            )
+        return proba
 
     def evaluate(self, model: Any, X_test: np.ndarray, y_test: np.ndarray) -> Metrics:
         if model is None:
@@ -56,13 +87,69 @@ class ModelEvaluator:
         except Exception as exc:
             raise EvaluationError(f"Metric computation failed: {exc}", cause=exc) from exc
 
-        if self.primary_metric and self.primary_metric not in metrics:
+        # Apply configured custom metrics.
+        for name, spec in self.custom_metrics.items():
+            try:
+                proba = (
+                    self._get_proba_strict(model, X_test)
+                    if spec.requires_proba
+                    else None
+                )
+                metrics[name] = spec.compute(
+                    y_test, y_pred, proba=proba
+                )
+            except EvaluationError:
+                raise
+            except Exception as exc:
+                raise EvaluationError(
+                    f"Custom metric {name!r} failed: {exc}", cause=exc
+                ) from exc
+
+        primary_name: str | None = None
+        if self.primary_metric is not None:
+            try:
+                primary_spec: MetricSpec = resolve_metric(
+                    self.primary_metric,
+                    custom_metrics=self.custom_metrics,
+                    task=self.task,
+                )
+            except Exception as exc:
+                raise EvaluationError(
+                    f"Configured metric {self.primary_metric!r} could not be resolved: {exc}",
+                    cause=exc,
+                ) from exc
+            primary_name = primary_spec.name
+            if primary_name not in metrics:
+                try:
+                    proba = (
+                        self._get_proba_strict(model, X_test)
+                        if primary_spec.requires_proba
+                        else None
+                    )
+                    metrics[primary_name] = primary_spec.compute(
+                        y_test, y_pred, proba=proba
+                    )
+                except Exception as exc:
+                    raise EvaluationError(
+                        f"Configured metric {primary_name!r} was not computed: {exc}",
+                        cause=exc,
+                    ) from exc
+
+        if primary_name is not None and primary_name not in metrics:
             raise EvaluationError(
-                f"Configured metric {self.primary_metric!r} was not computed."
+                f"Configured metric {primary_name!r} was not computed."
             )
         for key, value in metrics.items():
-            if not np.isfinite(float(value)):
+            try:
+                numeric = float(value)
+            except Exception as exc:
+                raise EvaluationError(
+                    f"Metric {key!r} did not return a numeric value: {value!r}",
+                    cause=exc,
+                ) from exc
+            if not np.isfinite(numeric):
                 raise EvaluationError(f"Metric {key!r} is not finite: {value!r}")
+            metrics[key] = numeric
         return metrics
 
     @staticmethod
@@ -81,9 +168,10 @@ class ModelEvaluator:
         if len(np.unique(y_test)) >= 2 and hasattr(model, "predict_proba"):
             try:
                 proba = model.predict_proba(X_test)
+                proba = np.asarray(proba)
                 if proba.ndim == 2 and proba.shape[1] == 2:
                     metrics["roc_auc"] = float(roc_auc_score(y_test, proba[:, 1]))
-                else:
+                elif proba.ndim == 2 and proba.shape[1] > 2:
                     metrics["roc_auc"] = float(
                         roc_auc_score(
                             y_test, proba, multi_class="ovr", average="weighted"
@@ -102,3 +190,17 @@ class ModelEvaluator:
             mae=float(mean_absolute_error(y_test, y_pred)),
             r2=float(r2_score(y_test, y_pred)),
         )
+
+
+def evaluate_model(
+    model: Any,
+    X_test: Any,
+    y_test: Any,
+    task: str,
+    metric: str | Any | None = None,
+    custom_metrics: Any = None,
+) -> Metrics:
+    """Convenience wrapper around :class:`ModelEvaluator`."""
+    return ModelEvaluator(
+        task=task, primary_metric=metric, custom_metrics=custom_metrics
+    ).evaluate(model, X_test, y_test)

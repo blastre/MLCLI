@@ -1,8 +1,14 @@
 # Core ML engine
 numpy
 pandas
+scipy
 scikit-learn
 joblib
+
+# Advanced and deep-learning model backends (optional at runtime)
+xgboost
+lightgbm
+torch
 
 # Testing
 pytest

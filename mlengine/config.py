@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+import copy
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
-from .errors import ConfigurationError
+from .errors import ConfigurationError, TrainingError
+from .metrics import (
+    CLASSIFICATION_METRICS,
+    REGRESSION_METRICS,
+    normalize_custom_metrics,
+    resolve_metric,
+)
 
 VALID_TASKS = ("classification", "regression", "auto")
-CLASSIFICATION_METRICS = ("accuracy", "precision", "recall", "f1", "roc_auc")
-REGRESSION_METRICS = ("r2", "rmse", "mae", "mse")
+VALID_HPO_STRATEGIES = ("none", "grid", "random")
 
 
 @dataclass
@@ -52,9 +58,12 @@ class ExperimentConfig:
     dataset: str
     target: str
     test_size: float = 0.2
-    metric: str | None = None
+    metric: str | Callable[..., float] | None = None
     cv_folds: int = 5
     random_state: int = 42
+    seed: int | None = None
+    random_seed: int | None = None
+    cv_shuffle: bool = True
     output_dir: str = "saved_models"
     save_model: bool = True
     dataset_version: int | None = None
@@ -86,6 +95,27 @@ class ExperimentConfig:
     text_vectorizer: str = "count"
     # Model selection options
     model_names: Sequence[str] | None = None
+    model: str | None = None
+    models: Sequence[str] | None = None
+    model_params: dict[str, Any] | None = None
+    hyperparameters: dict[str, Any] | None = None
+    param_grid: dict[str, Any] | None = None
+    hyperparameter_grid: dict[str, Any] | None = None
+    # Hyperparameter optimization
+    hpo_strategy: str = "none"
+    optimization: str | None = None
+    optimization_strategy: str | None = None
+    hpo_iterations: int = 10
+    optimization_iterations: int | None = None
+    # Early stopping
+    early_stopping: bool = False
+    early_stopping_rounds: int = 10
+    early_stopping_patience: int | None = None
+    patience: int | None = None
+    early_stopping_metric: str | None = None
+    early_stopping_validation_fraction: float = 0.1
+    # Custom evaluation metrics
+    custom_metrics: dict[str, Any] | list[Any] | Any | None = None
     # Observability
     log_file: str | None = "mlcli_logs/mlcli.log"
     log_level: str = "INFO"
@@ -122,15 +152,62 @@ class ExperimentConfig:
         if isinstance(self.random_state, bool) or not isinstance(self.random_state, int):
             raise ConfigurationError("random_state must be an integer.")
 
-        if self.metric is not None:
-            if not isinstance(self.metric, str) or not self.metric.strip():
-                raise ConfigurationError("metric must be a non-empty string or None.")
-            self.metric = self.metric.lower()
-            if self.metric not in CLASSIFICATION_METRICS + REGRESSION_METRICS:
+        explicit_seeds = []
+        for source_name in ("seed", "random_seed"):
+            value = getattr(self, source_name)
+            if value is not None:
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ConfigurationError(f"{source_name} must be an integer.")
+                explicit_seeds.append(value)
+        if explicit_seeds:
+            if len(set(explicit_seeds)) > 1:
+                raise ConfigurationError("seed and random_seed must match when both are set.")
+            explicit_seed = explicit_seeds[0]
+            # Default random_state is 42; an explicit seed overrides it unless
+            # random_state was also explicitly changed to a different value.
+            if self.random_state != 42 and self.random_state != explicit_seed:
                 raise ConfigurationError(
-                    f"Unknown metric {self.metric!r}. Supported metrics: "
-                    f"{CLASSIFICATION_METRICS + REGRESSION_METRICS}."
+                    "random_state conflicts with seed/random_seed; set only one."
                 )
+            self.random_state = explicit_seed
+
+        if not isinstance(self.cv_shuffle, bool):
+            raise ConfigurationError("cv_shuffle must be a boolean.")
+
+        # Custom metrics are validated and normalized for metric resolution,
+        # while the user-facing configuration keeps the original declaration.
+        custom_metric_specs = normalize_custom_metrics(
+            self.custom_metrics,
+            task=self.task if self.task in ("classification", "regression") else None,
+        )
+        self._custom_metric_specs = custom_metric_specs
+
+        if self.metric is not None:
+            if isinstance(self.metric, str):
+                if not self.metric.strip():
+                    raise ConfigurationError("metric must be a non-empty string or None.")
+                self.metric = self.metric.lower()
+                try:
+                    resolve_metric(
+                        self.metric,
+                        custom_metrics=custom_metric_specs,
+                        task=self.task if self.task in ("classification", "regression") else None,
+                    )
+                except Exception as exc:
+                    raise ConfigurationError(str(exc)) from exc
+            elif not callable(self.metric):
+                raise ConfigurationError(
+                    "metric must be a non-empty string, a callable, or None."
+                )
+            else:
+                try:
+                    resolve_metric(
+                        self.metric,
+                        custom_metrics=custom_metric_specs,
+                        task=self.task if self.task in ("classification", "regression") else None,
+                    )
+                except Exception as exc:
+                    raise ConfigurationError(str(exc)) from exc
 
         if not isinstance(self.numeric_strategy, str):
             raise ConfigurationError("numeric_strategy must be a string.")
@@ -270,6 +347,13 @@ class ExperimentConfig:
                     "dataset_version must be a positive integer or None."
                 )
 
+        if self.model is not None:
+            if not isinstance(self.model, str) or not self.model.strip():
+                raise ConfigurationError("model must be a non-empty model name or None.")
+            if self.model_names is None:
+                self.model_names = [self.model]
+        if self.models is not None and self.model_names is None:
+            self.model_names = self.models
         if self.model_names is not None:
             if isinstance(self.model_names, str):
                 self.model_names = [self.model_names]
@@ -277,23 +361,146 @@ class ExperimentConfig:
                 self.model_names = list(self.model_names)
             if not self.model_names:
                 raise ConfigurationError("model_names cannot be an empty list.")
+            normalized_names = []
+            try:
+                from .models import model_registry
+            except Exception:  # pragma: no cover - defensive against import cycles
+                model_registry = None
+            for name in self.model_names:
+                if not isinstance(name, str) or not name.strip():
+                    raise ConfigurationError("model_names must contain non-empty strings.")
+                key = name.strip().lower()
+                if model_registry is not None:
+                    try:
+                        model_registry.resolve_name(key)
+                    except TrainingError as exc:
+                        raise ConfigurationError(str(exc)) from exc
+                normalized_names.append(key)
+            self.model_names = normalized_names
+
+        if self.model_params is not None and not isinstance(self.model_params, dict):
+            raise ConfigurationError("model_params must be a dictionary or None.")
+        if self.hyperparameters is not None and not isinstance(self.hyperparameters, dict):
+            raise ConfigurationError("hyperparameters must be a dictionary or None.")
+        if self.hyperparameters or self.model_params:
+            merged: dict[str, Any] = {}
+            if self.hyperparameters:
+                merged.update(self.hyperparameters)
+            if self.model_params:
+                merged.update(self.model_params)
+            self.model_params = merged
+
+        if self.param_grid is not None and not isinstance(self.param_grid, dict):
+            raise ConfigurationError("param_grid must be a dictionary or None.")
+        if self.hyperparameter_grid is not None and not isinstance(
+            self.hyperparameter_grid, dict
+        ):
+            raise ConfigurationError("hyperparameter_grid must be a dictionary or None.")
+        if self.hyperparameter_grid or self.param_grid:
+            merged_grid: dict[str, Any] = {}
+            if self.hyperparameter_grid:
+                merged_grid.update(self.hyperparameter_grid)
+            if self.param_grid:
+                merged_grid.update(self.param_grid)
+            self.param_grid = merged_grid
+
+        strategy_value: Any = self.hpo_strategy
+        if self.optimization is not None:
+            strategy_value = self.optimization
+        if self.optimization_strategy is not None:
+            strategy_value = self.optimization_strategy
+        if not isinstance(strategy_value, str) or not strategy_value.strip():
+            raise ConfigurationError(
+                "hpo_strategy must be one of 'none', 'grid' or 'random'."
+            )
+        try:
+            from .optimization import normalize_strategy
+
+            self.hpo_strategy = normalize_strategy(strategy_value)
+        except TrainingError as exc:
+            raise ConfigurationError(str(exc)) from exc
+        if self.param_grid and self.hpo_strategy == "none":
+            # A supplied grid is an implicit request for grid search.
+            self.hpo_strategy = "grid"
+
+        if self.optimization_iterations is not None:
+            self.hpo_iterations = self.optimization_iterations
+        if (
+            isinstance(self.hpo_iterations, bool)
+            or not isinstance(self.hpo_iterations, int)
+            or self.hpo_iterations < 1
+        ):
+            raise ConfigurationError("hpo_iterations must be a positive integer.")
+
+        if not isinstance(self.early_stopping, bool):
+            raise ConfigurationError("early_stopping must be a boolean.")
+        if self.early_stopping_patience is not None:
+            self.early_stopping_rounds = self.early_stopping_patience
+        if self.patience is not None:
+            self.early_stopping_rounds = self.patience
+        if (
+            isinstance(self.early_stopping_rounds, bool)
+            or not isinstance(self.early_stopping_rounds, int)
+            or self.early_stopping_rounds < 1
+        ):
+            raise ConfigurationError("early_stopping_rounds must be a positive integer.")
+        if self.early_stopping_metric is not None:
+            if (
+                not isinstance(self.early_stopping_metric, str)
+                or not self.early_stopping_metric.strip()
+            ):
+                raise ConfigurationError(
+                    "early_stopping_metric must be a non-empty string or None."
+                )
+            self.early_stopping_metric = self.early_stopping_metric.strip().lower()
+            if self.early_stopping_metric not in ("loss", "val_loss", "deviance"):
+                try:
+                    resolve_metric(
+                        self.early_stopping_metric,
+                        custom_metrics=custom_metric_specs,
+                        task=self.task if self.task in ("classification", "regression") else None,
+                    )
+                except Exception as exc:
+                    raise ConfigurationError(
+                        f"Unknown early_stopping_metric "
+                        f"{self.early_stopping_metric!r}: {exc}"
+                    ) from exc
+        if isinstance(self.early_stopping_validation_fraction, bool) or not isinstance(
+            self.early_stopping_validation_fraction, (int, float)
+        ):
+            raise ConfigurationError(
+                "early_stopping_validation_fraction must be a number between 0 and 1."
+            )
+        if not 0 < float(self.early_stopping_validation_fraction) < 1:
+            raise ConfigurationError(
+                "early_stopping_validation_fraction must be strictly between 0 and 1."
+            )
+        self.early_stopping_validation_fraction = float(
+            self.early_stopping_validation_fraction
+        )
 
         self.log_level = str(self.log_level).upper()
         if self.log_level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
             raise ConfigurationError(f"Invalid log_level {self.log_level!r}.")
 
         if self.task != "auto" and self.metric is not None:
-            allowed = (
-                CLASSIFICATION_METRICS if self.task == "classification" else REGRESSION_METRICS
-            )
-            if self.metric not in allowed:
-                raise ConfigurationError(
-                    f"Metric {self.metric!r} is not valid for task {self.task!r}. "
-                    f"Use one of {allowed}."
+            if isinstance(self.metric, str):
+                allowed = (
+                    CLASSIFICATION_METRICS
+                    if self.task == "classification"
+                    else REGRESSION_METRICS
                 )
+                if (
+                    self.metric not in allowed
+                    and self.metric not in custom_metric_specs
+                ):
+                    raise ConfigurationError(
+                        f"Metric {self.metric!r} is not valid for task {self.task!r}. "
+                        f"Use one of {allowed}."
+                    )
 
     @property
-    def resolved_metric(self) -> str | None:
+    def resolved_metric(self) -> str | Callable[..., float] | None:
         """Metric used when ``metric`` is not explicitly configured.
 
         Returns ``None`` for ``task="auto"`` without an explicit metric; the
@@ -307,5 +514,25 @@ class ExperimentConfig:
             return "f1"
         return None
 
+    @property
+    def custom_metric_specs(self) -> dict[str, Any]:
+        """Normalized custom metric specifications (name -> MetricSpec)."""
+        specs = getattr(self, "_custom_metric_specs", None)
+        if specs is None:
+            specs = normalize_custom_metrics(
+                self.custom_metrics,
+                task=self.task if self.task in ("classification", "regression") else None,
+            )
+            self._custom_metric_specs = specs
+        return specs
+
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data: dict[str, Any] = {}
+        for config_field in fields(self):
+            value = getattr(self, config_field.name)
+            try:
+                value = copy.deepcopy(value)
+            except Exception:
+                pass
+            data[config_field.name] = value
+        return data
